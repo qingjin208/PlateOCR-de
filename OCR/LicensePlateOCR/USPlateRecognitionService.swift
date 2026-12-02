@@ -264,6 +264,189 @@ enum USVideoFrameSampler {
     }
 }
 
+/// Cross-frame voter for the US engine, living in the adapter so the German SDK and
+/// its `PlateVoteAggregator` stay untouched.
+///
+/// Why this is needed: `PlateVoteAggregator` was written for German plates. It counts
+/// votes by the FULL `PlateResult.text` string and decides "same plate" via
+/// `GermanPlateValidator.cityCode(in:)`. A US reading is `"California 8G0R834"` — the
+/// state name and the plate share one string, and neither is a German city code. So a
+/// one-glyph wobble in EITHER half produces a brand-new key, the correct and mistaken
+/// variants never merge, votes split, and the final listed row can be a reading that
+/// was seen once while the correct one was seen three times under three different
+/// spellings. This is the "correct answer appears during recognition but the final
+/// result is wrong / no result at all" symptom.
+///
+/// The camera path also only asks the SDK for one inference per frame (`sampleCount=1`),
+/// so this layer is the only place cross-frame correction can happen. It accumulates a
+/// short sliding window and emits, per physical plate, the most-voted state and the
+/// most-voted plate number after position-aware glyph folding. The downstream generic
+/// aggregator then sees a stable string and works as designed for both regions.
+private final class USPlateFrameVoter: @unchecked Sendable {
+    private struct Sample {
+        let text: String
+        let confidence: Float
+        let boundingBox: CGRect
+        let plateImage: CGImage?
+        let time: Date
+    }
+
+    private var samples: [Sample] = []
+    private let lock = NSLock()
+    /// ~10 frames at the camera's ~0.55 s cadence: long enough to outvote a single
+    /// bad OCR frame, short enough that a departing car does not linger.
+    private static let window: TimeInterval = 6.0
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        samples.removeAll()
+    }
+
+    /// Folds a US reading into a canonical signature. `text` is `"STATE PLATE"`;
+    /// the state is looked up against a fixed list (never a German city code), and the
+    /// plate number uses US confusable pairs. The two halves are folded independently
+    /// so a state wobble cannot corrupt the plate and vice versa.
+    private static func signature(_ text: String) -> (state: String, plate: String)? {
+        // Split on the LAST space: multi-word states ("New York ABC1234") must keep
+        // their full name, and only the trailing token is the plate number.
+        guard let split = text.lastIndex(of: " ") else { return nil }
+        let state = String(text[text.startIndex..<split]).uppercased()
+        let plate = foldPlate(String(text[text.index(after: split)...]).uppercased())
+        guard !state.isEmpty, !plate.isEmpty else { return nil }
+        return (state, plate)
+    }
+
+    /// Digit/letter pairs PaddleOCR confuses on US plates. Same spirit as the German
+    /// position-aware folding, but applied to the whole alphanumeric number (US plates
+    /// have no district/code split).
+    private static func foldPlate(_ plate: String) -> String {
+        String(plate.map { ch in
+            switch ch {
+            case "O", "Q", "D": return "0"
+            case "I", "L": return "1"
+            case "Z": return "2"
+            case "A": return "4"
+            case "S": return "5"
+            case "G": return "6"
+            case "T": return "7"
+            case "B": return "8"
+            default: return ch
+            }
+        })
+    }
+
+    /// Groups samples into physical plates by bounding-box overlap first (cheap and
+    /// robust while the phone is still), falling back to a near-identical folded
+    /// signature. Then picks the most-voted exact state and plate within each group.
+    func vote(_ readings: [USPlateReading], now: Date = Date()) -> [USPlateReading] {
+        lock.lock(); defer { lock.unlock() }
+        samples.removeAll { now.timeIntervalSince($0.time) > Self.window }
+        // Remember which samples are from THIS frame. Only those get emitted: a
+        // plate that left the frame must not keep being reported from old votes.
+        let currentStart = samples.count
+        for reading in readings {
+            samples.append(Sample(text: reading.text,
+                                  confidence: reading.confidence,
+                                  boundingBox: reading.boundingBox,
+                                  plateImage: reading.plateImage,
+                                  time: now))
+        }
+        guard !samples.isEmpty else { return [] }
+
+        // Union-find style grouping: a sample joins a group when its box overlaps the
+        // group's box or its folded signature is within one edit of a member's.
+        struct Group {
+            var members: [Int] = []
+            var box: CGRect
+        }
+        var groups: [Group] = []
+        for (index, sample) in samples.enumerated() {
+            guard let sig = Self.signature(sample.text) else { continue }
+            var target: Int?
+            for g in groups.indices {
+                let overlap = Self.iou(sample.boundingBox, groups[g].box)
+                let near = groups[g].members.contains { memberIndex in
+                    guard let memberSig = Self.signature(samples[memberIndex].text) else { return false }
+                    return memberSig.state == sig.state
+                        && Self.levenshtein(memberSig.plate, sig.plate) <= 1
+                }
+                if overlap >= 0.3 || near { target = g; break }
+            }
+            if let g = target {
+                groups[g].members.append(index)
+                groups[g].box = Self.smooth(groups[g].box, sample.boundingBox)
+            } else {
+                groups.append(Group(members: [index], box: sample.boundingBox))
+            }
+        }
+
+        var output: [USPlateReading] = []
+        for group in groups {
+            // Only emit groups that have at least one reading in the current frame.
+            guard group.members.contains(where: { $0 >= currentStart }) else { continue }
+            var stateVotes: [String: Int] = [:]
+            var plateVotes: [String: Int] = [:]
+            var bestByText: [String: Sample] = [:]
+            for index in group.members {
+                let sample = samples[index]
+                guard let sig = Self.signature(sample.text) else { continue }
+                stateVotes[sig.state, default: 0] += 1
+                plateVotes[sig.plate, default: 0] += 1
+                if bestByText[sample.text].map({ sample.confidence > $0.confidence }) ?? true {
+                    bestByText[sample.text] = sample
+                }
+            }
+            guard let state = stateVotes.max(by: { $0.value < $1.value })?.key,
+                  let plate = plateVotes.max(by: { $0.value < $1.value })?.key else { continue }
+            // Keep the exact text/spelling of the highest-confidence frame for the
+            // folded winner so the displayed number comes from a real reading.
+            let representative = bestByText.values
+                .filter { sample in
+                    guard let sig = Self.signature(sample.text) else { return false }
+                    return sig.state == state && sig.plate == plate
+                }
+                .max { $0.confidence < $1.confidence }
+            guard let rep = representative else { continue }
+            output.append(USPlateReading(text: rep.text,
+                                         confidence: rep.confidence,
+                                         boundingBox: rep.boundingBox,
+                                         plateImage: rep.plateImage))
+        }
+        return output
+    }
+
+    private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let intersection = a.intersection(b)
+        guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else { return 0 }
+        let area = intersection.width * intersection.height
+        let union = a.width * a.height + b.width * b.height - area
+        return union > 0 ? area / union : 0
+    }
+
+    private static func smooth(_ a: CGRect, _ b: CGRect) -> CGRect {
+        CGRect(x: a.minX + (b.minX - a.minX) * 0.5,
+               y: a.minY + (b.minY - a.minY) * 0.5,
+               width: a.width + (b.width - a.width) * 0.5,
+               height: a.height + (b.height - a.height) * 0.5)
+    }
+
+    private static func levenshtein(_ a: String, _ b: String) -> Int {
+        let x = Array(a), y = Array(b)
+        if x.isEmpty { return y.count }
+        if y.isEmpty { return x.count }
+        var previous = Array(0...y.count)
+        for i in x.indices {
+            var current = [i + 1]
+            for j in y.indices {
+                let cost = x[i] == y[j] ? 0 : 1
+                current.append(min(current[j] + 1, previous[j + 1] + 1, previous[j] + cost))
+            }
+            previous = current
+        }
+        return previous[y.count]
+    }
+}
+
 /// Adapter that exposes the US SDK through the same protocol the camera controller and
 /// the image/video passes already use. All US results are converted to `PlateResult`,
 /// whose bounding box is normalized so the existing overlays keep working unchanged.
@@ -273,10 +456,17 @@ final class USPlateRecognitionService: LicensePlateRecognizing, @unchecked Senda
 
     private let bridge: any USPlateSDKBridging
     private let context = CIContext(options: nil)
+    /// Live-camera cross-frame voter. Stills and video use their own dedup paths, so
+    /// only frames arriving with a detections callback (the camera funnel) vote here.
+    private let frameVoter = USPlateFrameVoter()
 
     init(bridge: any USPlateSDKBridging = USPlateSDKBridgeFactory.makeBridge()) {
         self.bridge = bridge
     }
+
+    /// Drops any accumulated frames — call when switching region or starting a new
+    /// capture session so a car seen before the switch cannot vote into the new one.
+    func resetVoting() { frameVoter.reset() }
 
     func recognizeFrame(_ pixelBuffer: CVPixelBuffer,
                         orientation: CGImagePropertyOrientation,
@@ -287,8 +477,14 @@ final class USPlateRecognitionService: LicensePlateRecognizing, @unchecked Senda
         // Camera frames arrive in portrait orientation; the original US demo's
         // purple crop box only exists on the live camera preview. Stills and
         // video frames are already full-frame images, so leave them uncropped.
-        let readings = try await bridge.recognize(buffer,
+        var readings = try await bridge.recognize(buffer,
                                                   useCenterCrop: orientation == .right)
+        // `onDetections != nil` is the camera funnel's signature. Only there do we
+        // need cross-frame correction: the SDK reads one frame at a time and the
+        // generic aggregator cannot merge US state+plate strings on its own.
+        if onDetections != nil {
+            readings = frameVoter.vote(readings)
+        }
         let width = CGFloat(CVPixelBufferGetWidth(buffer))
         let height = CGFloat(CVPixelBufferGetHeight(buffer))
         guard width > 0, height > 0 else {

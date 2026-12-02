@@ -312,6 +312,9 @@ struct ContentView: View {
         player?.pause()
         player = nil
         isPlaying = false
+        // Drop any US cross-frame votes from before the switch so a plate seen in
+        // the previous session cannot be counted into the new one.
+        usRecognizer.resetVoting()
         cameraController.setRecognizer(newRegion == .germany ? recognizer : usRecognizer)
     }
 
