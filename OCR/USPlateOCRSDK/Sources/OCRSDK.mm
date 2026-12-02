@@ -419,25 +419,25 @@ static YoloResult USDetectPlateTiled(YoloPredictor *predictor,
             try {
                 YoloResult best;
                 best.score = -1.f;
-                if (useCenterCrop) {
-                    // Camera: single pass over the demo's center strip, strict gate.
-                    std::vector<YoloResult> yoloResults = yoloPredictor->Predict(searchImage, 640, 640);
-                    for (const auto &object : yoloResults) {
-                        if (object.score > best.score && object.score >= 0.82f) best = object;
-                    }
-                } else {
-                    // Stills / video: the whole frame is too large for one 640 pass —
-                    // a small plate vanishes and OCR reads scenery. Tile it like the
-                    // German path so every tile shows the plate at a usable scale.
-                    int tileCount = 0;
-                    best = USDetectPlateTiled(yoloPredictor, searchImage,
-                                              /*tileSize=*/1024, /*overlap=*/0.3f,
-                                              /*scoreFloor=*/0.5f, &tileCount);
-                    NSLog(@"[OCRSDK-US] tiled detect: tiles=%d frame=%dx%d bestScore=%.3f "
-                          @"box=(%.1f,%.1f,%.1f,%.1f)",
-                          tileCount, searchImage.cols, searchImage.rows, best.score,
-                          best.x, best.y, best.w, best.h);
-                }
+                // Both paths use the tiled detector. The camera's center strip is
+                // already a crop, but it is still ~2200px wide; one 640 pass shrinks
+                // the plate to a few dozen pixels and the old 0.82 gate rejected
+                // every real detection (logs: bestScore 0.55). The missed crop made
+                // OCR read the whole strip and return only the right half of the
+                // number ("0515Z") with a shifted box. The geometry gate inside
+                // USDetectPlateTiled (AR 1.4-3.2, min size, no seam cuts) replaces
+                // the single score threshold, so lowering it to 0.5 does not bring
+                // back the bumper-band false positives.
+                int tileCount = 0;
+                best = USDetectPlateTiled(yoloPredictor, searchImage,
+                                          /*tileSize=*/(useCenterCrop ? 1280 : 1024),
+                                          /*overlap=*/0.3f,
+                                          /*scoreFloor=*/0.5f, &tileCount);
+                NSLog(@"[OCRSDK-US] %@ detect: tiles=%d frame=%dx%d bestScore=%.3f "
+                      @"box=(%.1f,%.1f,%.1f,%.1f)",
+                      useCenterCrop ? @"camera" : @"stills", tileCount,
+                      searchImage.cols, searchImage.rows, best.score,
+                      best.x, best.y, best.w, best.h);
                 if (best.score >= 0.f && best.w > 8 && best.h > 8) {
                     int x = std::max(0, (int)best.x);
                     int y = std::max(0, (int)best.y);

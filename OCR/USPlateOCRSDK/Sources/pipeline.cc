@@ -16,6 +16,7 @@
 #include "timer.h"    // NOLINT
 #include <algorithm>  // NOLINT
 #include <iostream>   // NOLINT
+#include <limits>     // NOLINT
 #include <map>        // NOLINT
 #include <string>
 #include <unordered_map>
@@ -1487,84 +1488,99 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
     for (size_t i = 0; i < recognizedTexts.size(); i++) {
         if (recognizedTexts[i].area > total_license_area) {
             total_license_area = recognizedTexts[i].area;
-            max_area_idx = i;
+            max_area_idx = (int)i;
             main_license = &recognizedTexts[i];
         }
     }
 
-    // 3.2 第二步：找与主区域匹配的分段车牌区域（高度接近+大致同线）
-    RecognizedText* sub_license = nullptr; // 分段车牌区域
+    // 3.2 第二步：把同一行上的所有文本块并进车牌。
+    // 旧逻辑只找"一个"分段块且要求面积≥主块20%，加州牌被拆成
+    // "ADJ" + "0515Z" 两段时，左边小段被丢掉，OCR 与框都只剩右半。
+    // 这里用"同基线 + 高度接近 + 水平相邻 + 合并后长宽比仍像车牌"做门控，
+    // 可以连续吞进多个分段；州名文字通常更矮/更高，不会被误并。
+    std::vector<int> plateIndices;
     if (main_license != nullptr) {
-        // 标记主区域为车牌
+        plateIndices.push_back(max_area_idx);
         main_license->is_license = true;
-        // 匹配规则：
-        // 1. 高度差异≤30%（可根据实际场景调整）
-        float height_tolerance = 0.3f;
-        float min_match_height = main_license->height * (1 - height_tolerance);
-        float max_match_height = main_license->height * (1 + height_tolerance);
-        // 2. 垂直方向偏差≤主区域高度的50%（判断是否“大致同线”）
-        float vertical_tolerance = main_license->height * 0.5f;
-        // 3. 面积≥主区域的20%（过滤过小的干扰区域）
-        float area_min_ratio = 0.2f;
-        float min_match_area = main_license->area * area_min_ratio;
-
-        // 遍历所有区域，找符合条件的分段区域
-        for (auto& text : recognizedTexts) {
-            // 跳过主区域自身
-            if (&text == main_license) continue;
-            // 满足所有匹配规则
-            bool is_height_match = (text.height >= min_match_height && text.height <= max_match_height);
-            bool is_vertical_align = (std::abs(text.center.y - main_license->center.y) <= vertical_tolerance);
-            bool is_area_valid = (text.area >= min_match_area);
-
-            if (is_height_match && is_vertical_align && is_area_valid) {
-                sub_license = &text;
-                sub_license->is_license = true; // 标记分段区域为车牌
-                total_license_area += text.area; // 累计车牌总面积
-                std::cout << "\n找到分段车牌区域 - 面积: " << text.area
-                          << ", 高度: " << text.height << ", 识别文本: " << text.text << std::endl;
-                break; // 假设只有一段分段区域（美国车牌通常最多两段）
+        // At most 6 segments: a US plate has <=8 characters, so this is enough
+        // and bounds the work when det returns a noisy field of text boxes.
+        for (int pass = 0; pass < 6; ++pass) {
+            float ux0 = std::numeric_limits<float>::max();
+            float uy0 = std::numeric_limits<float>::max();
+            float ux1 = -std::numeric_limits<float>::max();
+            float uy1 = -std::numeric_limits<float>::max();
+            for (int idx : plateIndices) {
+                const auto &b = recognizedTexts[idx].box;
+                for (const auto &p : b) {
+                    ux0 = std::min(ux0, (float)p[0]);
+                    ux1 = std::max(ux1, (float)p[0]);
+                    uy0 = std::min(uy0, (float)p[1]);
+                    uy1 = std::max(uy1, (float)p[1]);
+                }
             }
+            const float uh = uy1 - uy0;
+            if (uh < 1.f) break;
+
+            int bestIdx = -1;
+            float bestGap = std::numeric_limits<float>::max();
+            for (size_t i = 0; i < recognizedTexts.size(); ++i) {
+                if (std::find(plateIndices.begin(), plateIndices.end(), (int)i)
+                    != plateIndices.end()) continue;
+                const RecognizedText &t = recognizedTexts[i];
+                float x0 = std::numeric_limits<float>::max();
+                float y0 = std::numeric_limits<float>::max();
+                float x1 = -std::numeric_limits<float>::max();
+                float y1 = -std::numeric_limits<float>::max();
+                for (const auto &p : t.box) {
+                    x0 = std::min(x0, (float)p[0]);
+                    x1 = std::max(x1, (float)p[0]);
+                    y0 = std::min(y0, (float)p[1]);
+                    y1 = std::max(y1, (float)p[1]);
+                }
+                const float h = y1 - y0;
+                if (h < 1.f) continue;
+                // Same text line, comparable glyph height.
+                if (h < uh * 0.5f || h > uh * 1.6f) continue;
+                if (std::abs(t.center.y - (uy0 + uy1) / 2.f) > uh * 0.8f) continue;
+                // Horizontally adjacent to (or overlapping) the current union.
+                const float gap = (x1 < ux0) ? (ux0 - x1)
+                                : (x0 > ux1) ? (x0 - ux1) : 0.f;
+                if (gap > uh * 1.2f) continue;
+                const float newW = std::max(ux1, x1) - std::min(ux0, x0);
+                const float newH = std::max(uy1, y1) - std::min(uy0, y0);
+                // A merged plate is a wide, shallow strip; a tall/square union
+                // means we are swallowing scenery or a stacked two-line label.
+                if (newH < 1.f || newW / newH < 1.4f || newW / newH > 5.5f) continue;
+                if (gap < bestGap) { bestGap = gap; bestIdx = (int)i; }
+            }
+            if (bestIdx < 0) break;
+            plateIndices.push_back(bestIdx);
+            recognizedTexts[bestIdx].is_license = true;
+            total_license_area += recognizedTexts[bestIdx].area;
+            std::cout << "\n找到分段车牌区域 - 面积: " << recognizedTexts[bestIdx].area
+                      << ", 高度: " << recognizedTexts[bestIdx].height
+                      << ", 识别文本: " << recognizedTexts[bestIdx].text << std::endl;
         }
     }
 
-    // 3.3 第三步：合并主区域和分段区域的box，重新裁剪+OCR识别（核心！）
+    // 3.3 第三步：合并所有同行车牌文本块的box，重新裁剪+OCR识别（核心！）
     if (main_license != nullptr) {
-        std::vector<std::vector<int>> merged_box; // 合并后的完整车牌box
-        // 情况1：有分段区域→合并两个box的边界
-        if (sub_license != nullptr) {
-            // 1. 找两个box的整体边界（min_x, max_x, min_y, max_y）
-            int min_x = INT_MAX, max_x = INT_MIN;
-            int min_y = INT_MAX, max_y = INT_MIN;
-            // 遍历主区域box的所有点
-            for (const auto& p : main_license->box) {
+        int min_x = INT_MAX, max_x = INT_MIN;
+        int min_y = INT_MAX, max_y = INT_MIN;
+        for (int idx : plateIndices) {
+            for (const auto& p : recognizedTexts[idx].box) {
                 min_x = std::min(min_x, p[0]);
                 max_x = std::max(max_x, p[0]);
                 min_y = std::min(min_y, p[1]);
                 max_y = std::max(max_y, p[1]);
             }
-            // 遍历分段区域box的所有点，更新整体边界
-            for (const auto& p : sub_license->box) {
-                min_x = std::min(min_x, p[0]);
-                max_x = std::max(max_x, p[0]);
-                min_y = std::min(min_y, p[1]);
-                max_y = std::max(max_y, p[1]);
-            }
-            // 2. 生成合并后的四边形box（按左上、右上、右下、左下顺序，确保是有效四边形）
-            merged_box = {
-                    {min_x, min_y},     // 左上
-                    {max_x, min_y},     // 右上
-                    {max_x, max_y},     // 右下
-                    {min_x, max_y}      // 左下
-            };
-            std::cout << "\n合并后车牌box - 左上(" << min_x << "," << min_y
-                      << "), 右下(" << max_x << "," << max_y << ")" << std::endl;
         }
-            // 情况2：无分段区域→直接用主区域的box
-        else {
-            merged_box = main_license->box;
-            std::cout << "\n无分段车牌，使用主区域box" << std::endl;
-        }
+        // 保持按左上、右上、右下、左下顺序的轴对齐四边形。
+        std::vector<std::vector<int>> merged_box = {
+                {min_x, min_y}, {max_x, min_y}, {max_x, max_y}, {min_x, max_y}
+        };
+        std::cout << "\n合并后车牌box(" << plateIndices.size() << "段) - 左上(" << min_x
+                  << "," << min_y << "), 右下(" << max_x << "," << max_y << ")" << std::endl;
 
         // Publish the exact quad the engine is about to read the plate from. The
         // overlay uses this instead of the enclosing ROI so the box hugs the plate.
