@@ -569,7 +569,8 @@ struct ContentView: View {
     @ViewBuilder
     private var resultsSection: some View {
         if source == .camera {
-            CameraResultsView(controller: cameraController)
+            CameraResultsView(controller: cameraController,
+                              isUS: plateRegion == .unitedStates)
         } else if !results.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -589,7 +590,8 @@ struct ContentView: View {
                 }
                 .padding(.horizontal)
                 ForEach(Array(results.enumerated()), id: \.element.id) { pair in
-                    PlateCardView(result: pair.element, index: pair.offset + 1)
+                    PlateCardView(result: pair.element, index: pair.offset + 1,
+                                  isUS: plateRegion == .unitedStates)
                         .padding(.horizontal)
                 }
             }
@@ -1175,11 +1177,21 @@ private struct ConfidenceBar: View {
     }
 }
 
+/// US readings arrive as one "State PLATE" string (e.g. "New York ABC1234"). Split on
+/// the LAST space so multi-word state names stay intact; the trailing token is the plate.
+private func splitUSReading(_ text: String) -> (state: String, plate: String) {
+    guard let split = text.lastIndex(of: " ") else { return (text, "") }
+    return (String(text[..<split]), String(text[text.index(after: split)...]))
+}
+
 /// One recognition result rendered as a card: stable plate colour swatch (matches the
 /// on-screen overlay), German-plate visual, index, confidence and candidates.
 private struct PlateCardView: View {
     let result: PlateResult
     let index: Int
+    /// US cards show only the state name and plate number on two lines; German cards
+    /// keep the original metadata layout.
+    let isUS: Bool
 
     private var paletteColor: PlateOverlayColor {
         PlateOverlayPalette.color(forText: result.text, box: result.boundingBox)
@@ -1194,29 +1206,45 @@ private struct PlateCardView: View {
             CorrectedPlateView(cgImage: result.correctedPlateImage,
                                text: result.text)
                 .frame(width: 132)
-            VStack(alignment: .leading, spacing: 4) {
-                // Keep the full reading visible — a long US "State PLATE" string
-                // must not be clipped to "California AD..." by competing metadata.
-                Text(result.text)
-                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .minimumScaleFactor(0.7)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(2)
-                HStack(spacing: 8) {
-                    Text("#\(index)").font(.caption2).foregroundStyle(.secondary)
-                    if result.votes > 1 {
-                        Text("\(result.votes) frames").font(.caption2).foregroundStyle(.tertiary)
+            if isUS {
+                // Only the two fields the user actually needs. Dropping the
+                // frames/%/candidates row gives each line the full card width,
+                // so neither the state nor the plate is ever clipped.
+                let parts = splitUSReading(result.text)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(parts.state)
+                        .font(.system(size: 15, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !parts.plate.isEmpty {
+                        Text(parts.plate)
+                            .font(.system(size: 18, weight: .bold, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("\(Int(result.confidence * 100))%")
-                        .font(.caption2).foregroundStyle(.secondary)
                 }
-                ConfidenceBar(value: result.confidence)
-                if result.candidates.count > 1 {
-                    Text("Candidates: " + result.candidates.prefix(3).map(\.text).joined(separator: " / "))
-                        .font(.caption2).foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(result.text)
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .minimumScaleFactor(0.7)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text("#\(index)").font(.caption2).foregroundStyle(.secondary)
+                        if result.votes > 1 {
+                            Text("\(result.votes) frames").font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        Text("\(Int(result.confidence * 100))%")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    ConfidenceBar(value: result.confidence)
+                    if result.candidates.count > 1 {
+                        Text("Candidates: " + result.candidates.prefix(3).map(\.text).joined(separator: " / "))
+                            .font(.caption2).foregroundStyle(.tertiary)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
@@ -1228,6 +1256,8 @@ private struct PlateCardView: View {
 /// are already boxed on the video, so the list carries the rolling log.
 struct CameraResultsView: View {
     let controller: CameraController
+    /// US history cards show only state + plate on two lines; German cards keep metadata.
+    let isUS: Bool
 
     /// `fileprivate` on purpose: the sibling `HistoryCardView` in this file formats its
     /// timestamp with the same formatter, and `private` would hide it from that type.
@@ -1264,7 +1294,7 @@ struct CameraResultsView: View {
                 // Newest first: `recognitionHistory` is appended chronologically, so reverse it.
                 ForEach(Array(history.reversed().prefix(Self.displayLimit).enumerated()),
                         id: \.element.id) { pair in
-                    HistoryCardView(entry: pair.element)
+                    HistoryCardView(entry: pair.element, isUS: isUS)
                         .padding(.horizontal)
                 }
             }
@@ -1277,6 +1307,9 @@ struct CameraResultsView: View {
 /// current frame's result array.
 private struct HistoryCardView: View {
     let entry: CameraRecognitionLogEntry
+    /// US cards show only the state name and plate number on two lines; German cards
+    /// keep the original timestamp/frames/% metadata.
+    let isUS: Bool
 
     private var paletteColor: PlateOverlayColor {
         PlateOverlayPalette.color(for: PlateOverlayPalette.key(text: entry.result.text,
@@ -1295,25 +1328,43 @@ private struct HistoryCardView: View {
             CorrectedPlateView(cgImage: entry.result.correctedPlateImage,
                                text: entry.result.text)
                 .frame(width: 132)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(entry.result.text)
-                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                    .minimumScaleFactor(0.7)
-                    // Let the full reading wrap instead of hiding it behind "...".
-                    .fixedSize(horizontal: false, vertical: true)
-                    .lineLimit(2)
-                HStack(spacing: 8) {
-                    Text("\(Int(entry.result.confidence * 100))%")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Text("\(entry.votes)/\(entry.totalVotes) frames")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
-                    Text(CameraResultsView.timeFormatter.string(from: entry.date))
-                        .font(.caption2).foregroundStyle(.tertiary)
+            if isUS {
+                // US: state and plate each own a full-width line. The trailing
+                // frames/%/time row is what previously squeezed the reading into
+                // one clipped line ("California AD..."), so it is dropped here.
+                let parts = splitUSReading(entry.result.text)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(parts.state)
+                        .font(.system(size: 15, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !parts.plate.isEmpty {
+                        Text(parts.plate)
+                            .font(.system(size: 18, weight: .bold, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                ConfidenceBar(value: entry.result.confidence)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.result.text)
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                        .minimumScaleFactor(0.7)
+                        // Let the full reading wrap instead of hiding it behind "...".
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text("\(Int(entry.result.confidence * 100))%")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text("\(entry.votes)/\(entry.totalVotes) frames")
+                            .font(.caption2).foregroundStyle(.tertiary)
+                        Spacer(minLength: 0)
+                        Text(CameraResultsView.timeFormatter.string(from: entry.date))
+                            .font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    ConfidenceBar(value: entry.result.confidence)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
