@@ -1026,10 +1026,12 @@ std::tuple<std::vector<std::string>, std::vector<float>> categorizeImage(cv::Mat
     cv::Mat cvimg;
     if (img.channels() == 4) {
         cvtColor(img, cvimg, COLOR_RGBA2RGB);
+    } else {
+        cvimg = img;  // resize(dst) below must keep 3 channels for the tensor
     }
-    
+
     // 调整图像大小为模型输入尺寸
-    cv::resize(img, cvimg, cv::Size(224, 224));
+    cv::resize(cvimg, cvimg, cv::Size(224, 224));
     
     std::unique_ptr<Tensor> input_tensor1(net_mbv1->GetInput(0));
     input_tensor1->Resize({1, 3, 224, 224});
@@ -1590,11 +1592,27 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
         try {
             // 1. 用合并后的box裁剪旋转区域
             cv::Mat merged_crop = GetRotateCropImage(img_copy, merged_box);
-            // Publish the perspective-corrected plate close-up. The original demo
-            // classified the state from the user-drawn plate box (a plate close-up),
-            // not from a background-heavy ROI — use the same crop here for both the
-            // classifier input and the history thumbnail.
-            if (plateCropOut && !merged_crop.empty()) *plateCropOut = merged_crop.clone();
+            // The state classifier was trained on the original demo's 2:1 USER-DRAWN
+            // plate ROI: the whole plate (border + printed state name + a little
+            // bumper), NOT a tight crop of the number line. Feeding it `merged_crop`
+            // (text only, AR often 5-8) stretched every glyph when resized to
+            // 224x224, collapsed the class score to ~1%, and silently handed the
+            // state over to the OCR fallback — exactly "the classifier is gone".
+            // Expand the merged text quad back into a full-plate close-up (~2:1)
+            // and use that for BOTH the classifier and the history thumbnail.
+            if (plateCropOut) {
+                const int bw = std::max(1, max_x - min_x);
+                const int bh = std::max(1, max_y - min_y);
+                const int padX = std::max(0, (int)(bw * 0.03f));
+                const int targetH = std::max(bh, (int)(bw / 2.0f));
+                const int padY = std::max(0, (targetH - bh) / 2);
+                const int x0 = std::max(0, min_x - padX), y0 = std::max(0, min_y - padY);
+                const int x1 = std::min(img_copy.cols, max_x + padX);
+                const int y1 = std::min(img_copy.rows, max_y + padY);
+                if (x1 > x0 && y1 > y0 && !img_copy.empty()) {
+                    *plateCropOut = img_copy(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
+                }
+            }
             // 2. 灰度化→三通道BGR（与原有预处理逻辑一致）
             cv::Mat merged_gray;
             cv::cvtColor(merged_crop, merged_gray, cv::COLOR_BGR2GRAY);
@@ -1683,7 +1701,8 @@ std::tuple<cv::Mat, std::vector<std::string>> Pipeline::Process(cv::Mat img, std
     //     demo (a plate close-up inside the user box), not a background-heavy ROI.
     auto [provisionalOCRStateName,provisionalOCRStateNameScores, provisionalOCRLicensePlateName,provisionalOCRLincensePlateArea] = OCRImages(img,output_img_path,res_txt,plateBoxOut,plateCropOut);
 
-    // 2.2 分类：优先用 OCR 裁出的车牌特写，OCR 无框时回退整图。
+    // 2.2 分类：用 OCR 文本行扩展出的完整车牌特写（~2:1，含边框与州名字样），
+    //     与原始 demo 用户画的 ROI 等价；OCR 无框时回退整块 ROI。
     cv::Mat classifyInput = (plateCropOut && !plateCropOut->empty()) ? *plateCropOut : img;
     auto [labels, scores] = categorizeImage(classifyInput);
     
