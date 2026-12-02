@@ -1358,7 +1358,9 @@ Mat darkenLicenseText(const Mat& src) {
  * @return 返回一个元组，包含处理后的图像和结构化的识别结果
  */
 std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat img, std::string output_img_path,
-                                                                      std::vector<std::string> &res_txt) {
+                                                                      std::vector<std::string> &res_txt,
+                                                                      std::vector<std::vector<int>>* plateBoxOut) {
+    if (plateBoxOut) plateBoxOut->clear();
     // 1. 验证图片有效性
     if (img.empty() || img.channels() != 3) {
         return {"", 0.0, "", 0};
@@ -1562,6 +1564,10 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
             std::cout << "\n无分段车牌，使用主区域box" << std::endl;
         }
 
+        // Publish the exact quad the engine is about to read the plate from. The
+        // overlay uses this instead of the enclosing ROI so the box hugs the plate.
+        if (plateBoxOut) *plateBoxOut = merged_box;
+
         // ---------------------- 关键：用合并后的box重新走OCR流程 ----------------------
         try {
             // 1. 用合并后的box裁剪旋转区域
@@ -1631,7 +1637,8 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
  * 程序开始识别
  */
 std::tuple<cv::Mat, std::vector<std::string>> Pipeline::Process(cv::Mat img, std::string output_img_path,
-                                                                std::vector<std::string> &res_txt) {
+                                                                std::vector<std::string> &res_txt,
+                                                                std::vector<std::vector<int>>* plateBoxOut) {
     int use_direction_classify = int(Config_["use_direction_classify"]); // NOLINT
 
     // 存储识别结果
@@ -1651,7 +1658,7 @@ std::tuple<cv::Mat, std::vector<std::string>> Pipeline::Process(cv::Mat img, std
     auto [labels, scores] = categorizeImage(img);
     
     // 使用OCR进行二次检测
-    auto [provisionalOCRStateName,provisionalOCRStateNameScores, provisionalOCRLicensePlateName,provisionalOCRLincensePlateArea] = OCRImages(img,output_img_path,res_txt);
+    auto [provisionalOCRStateName,provisionalOCRStateNameScores, provisionalOCRLicensePlateName,provisionalOCRLincensePlateArea] = OCRImages(img,output_img_path,res_txt,plateBoxOut);
     
     // 判断分类结果的置信度
     if (scores[0] > 0.1 && scores[0]>(scores[1]*2)) {
@@ -1826,7 +1833,8 @@ std::vector<PlateRecognition> Pipeline::ProcessAll(cv::Mat img, int sampleCount)
         }
         std::vector<std::string> resTxt;
         cv::Mat visualized;
-        std::tie(visualized, resTxt) = this->Process(sample, "ocr_result.jpg", resTxt);
+        std::vector<std::vector<int>> readBox;
+        std::tie(visualized, resTxt) = this->Process(sample, "ocr_result.jpg", resTxt, &readBox);
         if (resTxt.size() < 5) continue;
 
         ResultData d;
@@ -1836,6 +1844,10 @@ std::vector<PlateRecognition> Pipeline::ProcessAll(cv::Mat img, int sampleCount)
         if (!std::isfinite(d.stateConfidence)) d.stateConfidence = 0.0;
         d.licensePlate = resTxt[3];  // already toupper+alnum by processLicensePlate in Process
         try { d.plateArea = std::stoi(resTxt[4]); } catch (...) { d.plateArea = 0; }
+        // readBox is in the scaled sample's pixel coordinates; keep the scale so
+        // it can be mapped back to the original ROI before drawing.
+        d.plateBox = readBox;
+        d.scale = scales[i];
         reads.push_back(d);
         std::cout << "[OCRSDK-US] read " << i << " scale=" << scales[i]
                   << " src=" << d.stateSource << " state=" << d.stateName
@@ -1857,15 +1869,52 @@ std::vector<PlateRecognition> Pipeline::ProcessAll(cv::Mat img, int sampleCount)
     for (const auto& r : reads) conf = std::max(conf, r.stateConfidence);
     if (!std::isfinite(conf)) conf = 0.0;
 
+    // Pick the text-line quad from the read that produced the final plate number.
+    // Prefer a read whose plate text matches the winner; among those, the one with
+    // the largest plateArea (the most complete read) gives the most stable box.
+    // Fall back to any read with a valid box, then to the whole ROI as a last resort
+    // so a degenerate OCR can never leave the overlay without a box.
+    const ResultData* boxSource = nullptr;
+    int bestArea = -1;
+    for (const auto& r : reads) {
+        if (r.plateBox.size() < 3) continue;
+        if (r.licensePlate == plate && r.plateArea > bestArea) {
+            bestArea = r.plateArea;
+            boxSource = &r;
+        }
+    }
+    if (!boxSource) {
+        for (const auto& r : reads) {
+            if (r.plateBox.size() >= 3 && r.plateArea > bestArea) {
+                bestArea = r.plateArea;
+                boxSource = &r;
+            }
+        }
+    }
+
     PlateRecognition result;
     result.text = text;
     result.confidence = static_cast<float>(std::min(1.0, std::max(0.0, conf)));
-    // The box is the whole plate ROI (YOLO-localized by the caller), expressed in
-    // ROI pixel coordinates; the SDK adds the ROI offset for the overlay.
-    result.box = {{0, 0},
-                  {static_cast<int>(img.cols), 0},
-                  {static_cast<int>(img.cols), static_cast<int>(img.rows)},
-                  {0, static_cast<int>(img.rows)}};
+    if (boxSource) {
+        // Undo that read's scale so the quad maps back into the original ROI
+        // coordinate space, which is what the SDK offsets for the overlay expect.
+        const float inv = (boxSource->scale > 0.f) ? (1.f / boxSource->scale) : 1.f;
+        result.box.clear();
+        for (const auto& pt : boxSource->plateBox) {
+            if (pt.size() < 2) continue;
+            result.box.push_back({static_cast<int>(std::lround(pt[0] * inv)),
+                                  static_cast<int>(std::lround(pt[1] * inv))});
+        }
+        std::cout << "[OCRSDK-US] overlay box from OCR text quad (scale="
+                  << boxSource->scale << "): " << result.box.size() << " pts" << std::endl;
+    }
+    if (result.box.size() < 3) {
+        // Last resort: enclosing ROI. The SDK still gets a usable (if coarse) box.
+        result.box = {{0, 0},
+                      {static_cast<int>(img.cols), 0},
+                      {static_cast<int>(img.cols), static_cast<int>(img.rows)},
+                      {0, static_cast<int>(img.rows)}};
+    }
     results.push_back(result);
     return results;
 }

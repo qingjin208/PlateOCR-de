@@ -34,6 +34,12 @@ struct ResultData {
     double stateConfidence;       // 州名分类/OCR 的置信度/分数
     std::string licensePlate;     // OCR 获取的车牌号
     int plateArea;                // 车牌号对应的面积
+    // The exact text-line quad OCR used to read the plate, in the coordinates of
+    // the image passed to Process (ROI pixels). Carried out so overlays draw the
+    // plate the engine actually read, not the enclosing search region.
+    std::vector<std::vector<int>> plateBox;
+    float scale;                  // scale applied to the ROI for this read (for inverse mapping)
+    ResultData() : stateConfidence(0.0), plateArea(0), scale(1.0f) {}
 };
 
 /// One result returned to the app through the external-frame API. The text is
@@ -53,10 +59,12 @@ public:
            const std::string &label_path);
   
   std::tuple<cv::Mat, std::vector<std::string>> Process(cv::Mat srcimg, std::string output_img_path,
-                  std::vector<std::string> &res_txt);
+                  std::vector<std::string> &res_txt,
+                  std::vector<std::vector<int>>* plateBoxOut = nullptr);
     
   std::tuple<std::string,double, std::string,int> OCRImages(cv::Mat img, std::string output_img_path,
-                                                                        std::vector<std::string> &res_txt);
+                                                                        std::vector<std::string> &res_txt,
+                                                                        std::vector<std::vector<int>>* plateBoxOut = nullptr);
 
   /// External-frame entry: runs the full iOS pipeline (YOLO plate box is applied
   /// by the caller; this receives the plate ROI) and returns app-facing results.
