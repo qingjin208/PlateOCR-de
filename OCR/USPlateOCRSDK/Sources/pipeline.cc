@@ -1584,34 +1584,38 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
         std::cout << "\n合并后车牌box(" << plateIndices.size() << "段) - 左上(" << min_x
                   << "," << min_y << "), 右下(" << max_x << "," << max_y << ")" << std::endl;
 
-        // Publish the exact quad the engine is about to read the plate from. The
-        // overlay uses this instead of the enclosing ROI so the box hugs the plate.
-        if (plateBoxOut) *plateBoxOut = merged_box;
+        // Build ONE full-plate rectangle shared by the on-screen box, the state
+        // classifier and the history thumbnail. The raw `merged_box` is only the OCR
+        // text line (frequently just the number row, without the state name printed
+        // at the top or the plate border), so drawing it makes the green box look
+        // offset / too small. Padding it back out to a ~2:1 plate close-up keeps the
+        // overlay box, the classifier input and the thumbnail on the SAME geometry.
+        const int bw = std::max(1, max_x - min_x);
+        const int bh = std::max(1, max_y - min_y);
+        const int padX = std::max(0, (int)(bw * 0.03f));
+        const int targetH = std::max(bh, (int)(bw / 2.0f));
+        const int padY = std::max(0, (targetH - bh) / 2);
+        const int fullX0 = std::max(0, min_x - padX), fullY0 = std::max(0, min_y - padY);
+        const int fullX1 = std::min(img_copy.cols, max_x + padX);
+        const int fullY1 = std::min(img_copy.rows, max_y + padY);
+        const bool fullValid = (fullX1 > fullX0 && fullY1 > fullY0 && !img_copy.empty());
+        const std::vector<std::vector<int>> fullPlateBox = {
+                {fullX0, fullY0}, {fullX1, fullY0}, {fullX1, fullY1}, {fullX0, fullY1}
+        };
+        // Overlay box = the full-plate rect (fall back to the text quad if degenerate).
+        if (plateBoxOut) *plateBoxOut = fullValid ? fullPlateBox : merged_box;
 
         // ---------------------- 关键：用合并后的box重新走OCR流程 ----------------------
         try {
-            // 1. 用合并后的box裁剪旋转区域
+            // 1. 用合并后的box裁剪旋转区域 (OCR still reads the tight text line)
             cv::Mat merged_crop = GetRotateCropImage(img_copy, merged_box);
             // The state classifier was trained on the original demo's 2:1 USER-DRAWN
             // plate ROI: the whole plate (border + printed state name + a little
-            // bumper), NOT a tight crop of the number line. Feeding it `merged_crop`
-            // (text only, AR often 5-8) stretched every glyph when resized to
-            // 224x224, collapsed the class score to ~1%, and silently handed the
-            // state over to the OCR fallback — exactly "the classifier is gone".
-            // Expand the merged text quad back into a full-plate close-up (~2:1)
-            // and use that for BOTH the classifier and the history thumbnail.
-            if (plateCropOut) {
-                const int bw = std::max(1, max_x - min_x);
-                const int bh = std::max(1, max_y - min_y);
-                const int padX = std::max(0, (int)(bw * 0.03f));
-                const int targetH = std::max(bh, (int)(bw / 2.0f));
-                const int padY = std::max(0, (targetH - bh) / 2);
-                const int x0 = std::max(0, min_x - padX), y0 = std::max(0, min_y - padY);
-                const int x1 = std::min(img_copy.cols, max_x + padX);
-                const int y1 = std::min(img_copy.rows, max_y + padY);
-                if (x1 > x0 && y1 > y0 && !img_copy.empty()) {
-                    *plateCropOut = img_copy(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
-                }
+            // bumper), NOT a tight crop of the number line. Use the same full-plate
+            // rect as the overlay for BOTH the classifier and the history thumbnail.
+            if (plateCropOut && fullValid) {
+                *plateCropOut = img_copy(cv::Rect(fullX0, fullY0,
+                                                  fullX1 - fullX0, fullY1 - fullY0)).clone();
             }
             // 2. 灰度化→三通道BGR（与原有预处理逻辑一致）
             cv::Mat merged_gray;

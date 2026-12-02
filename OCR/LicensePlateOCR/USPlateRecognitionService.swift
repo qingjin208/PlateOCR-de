@@ -407,9 +407,13 @@ private final class USPlateFrameVoter: @unchecked Sendable {
                 }
                 .max { $0.confidence < $1.confidence }
             guard let rep = representative else { continue }
+            // Text/confidence come from the winning frame, but geometry comes from
+            // the group's cross-frame smoothed box: a single frame's OCR text quad
+            // can be clipped or shifted, while the accumulated box is stable. The
+            // downstream CameraController smooths again, so start from a clean one.
             output.append(USPlateReading(text: rep.text,
                                          confidence: rep.confidence,
-                                         boundingBox: rep.boundingBox,
+                                         boundingBox: group.box,
                                          plateImage: rep.plateImage))
         }
         return output
