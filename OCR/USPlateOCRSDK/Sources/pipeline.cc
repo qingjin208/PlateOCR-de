@@ -1124,6 +1124,66 @@ std::string processLicensePlate(const std::string& text) {
     return cleaned.substr(start, end - start + 1);
 }
 
+// ---------------------------------------------------------------------------
+// How likely is an OCR text line to be the actual US plate number (as opposed
+// to the state name, a slogan printed on the plate, or a small sticker)?
+//
+// The original demo let the user draw a 2:1 box around the plate, so the plate
+// number was the dominant text inside that box. The port has to pick the line
+// automatically. It used to take the LARGEST text region — on an Arizona plate
+// the bottom slogan "GRAND CANYON STATE" is a long strip whose area exceeds the
+// real number "INVIONE", so the slogan became the plate: the overlay box, the
+// history thumbnail, the OCR string and the classifier crop all locked onto the
+// slogan (reported as "GRANDCANYONSTAT E" / "California", box over the desk
+// below the plate). Score the line instead:
+//   * canonical US numbers are 5-8 alphanumeric chars ("8G0R834", "INVIONE");
+//   * one space is fine ("ABC 1234"), two+ means a multi-word slogan;
+//   * mixed letters+digits is the strongest single signal;
+//   * an exact match to a state label is the state name, not the number;
+//   * very long all-letter strings are slogans, very short ones are stickers.
+// ---------------------------------------------------------------------------
+static int USPlateTextScore(const std::string& raw,
+                            const std::vector<std::string>& stateLabels) {
+    std::string cleaned;
+    int spaces = 0;
+    for (unsigned char ch : raw) {
+        if (std::isalnum(ch)) {
+            cleaned.push_back((char)std::toupper(ch));
+        } else if (ch == ' ' || ch == '\t') {
+            ++spaces;
+        }
+    }
+    if (cleaned.empty()) return -100000;
+    const int len = (int)cleaned.size();
+
+    int score = 0;
+    if (len >= 5 && len <= 8) score += 100;        // canonical plate number
+    else if (len >= 3 && len < 5) score += 20;     // short but possible
+    else if (len > 8 && len <= 10) score -= 20;    // long vanity / dotted
+    else score -= 200;                             // slogan or tiny sticker
+
+    if (spaces >= 2) score -= 150;                 // "GRAND CANYON STATE"
+    else if (spaces == 1) score -= 10;             // "ABC 1234" is legitimate
+
+    bool hasDigit = false, hasAlpha = false;
+    for (char c : cleaned) {
+        if (std::isdigit((unsigned char)c)) hasDigit = true;
+        else hasAlpha = true;
+    }
+    if (hasDigit && hasAlpha) score += 60;         // mixed alnum: strongest
+    else if (hasDigit) score += 10;
+
+    // An exact state name is the printed state, never the plate number.
+    for (const auto& label : stateLabels) {
+        std::string upper;
+        for (unsigned char ch : label) {
+            if (std::isalnum(ch)) upper.push_back((char)std::toupper(ch));
+        }
+        if (!upper.empty() && cleaned == upper) { score -= 500; break; }
+    }
+    return score;
+}
+
 //cv::Mat preprocessForOCR(const cv::Mat& inputMat) {
 //    // 1. 检查输入有效性
 //    if (inputMat.empty()) {
@@ -1486,13 +1546,21 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
     int max_area_idx = -1;
     RecognizedText* main_license = nullptr; // 主车牌区域（面积最大）
 
-    // 3.1 第一步：找到面积最大的主车牌区域
+    // 3.1 第一步：找到最像车牌号的主区域。
+    // 旧逻辑按面积最大选，亚利桑那牌底部 "GRAND CANYON STATE" 标语面积大于
+    // 真车牌号 "INVIONE"，导致框/缩略图/OCR文字/州分类全部锁死在标语上。
+    // 改用 USPlateTextScore：5-8 位混合字母数字、非州名、非长标语的得分最高。
+    int bestPlateScore = std::numeric_limits<int>::min();
     for (size_t i = 0; i < recognizedTexts.size(); i++) {
-        if (recognizedTexts[i].area > total_license_area) {
-            total_license_area = recognizedTexts[i].area;
+        const int textScore = USPlateTextScore(recognizedTexts[i].text, g_labels);
+        if (textScore > bestPlateScore) {
+            bestPlateScore = textScore;
             max_area_idx = (int)i;
             main_license = &recognizedTexts[i];
         }
+    }
+    if (main_license != nullptr) {
+        total_license_area = main_license->area;
     }
 
     // 3.2 第二步：把同一行上的所有文本块并进车牌。
@@ -1529,6 +1597,15 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
                 if (std::find(plateIndices.begin(), plateIndices.end(), (int)i)
                     != plateIndices.end()) continue;
                 const RecognizedText &t = recognizedTexts[i];
+                // Never swallow a printed slogan ("GRAND CANYON STATE", 18 chars)
+                // into the plate quad. A genuine plate segment is at most 8 chars,
+                // so a long text block here is scenery/slogan regardless of how
+                // temptingly its baseline lines up with the number row.
+                std::string tClean;
+                for (unsigned char ch : t.text) {
+                    if (std::isalnum(ch)) tClean.push_back((char)std::toupper(ch));
+                }
+                if (tClean.size() > 10) continue;
                 float x0 = std::numeric_limits<float>::max();
                 float y0 = std::numeric_limits<float>::max();
                 float x1 = -std::numeric_limits<float>::max();
@@ -1843,18 +1920,30 @@ static std::pair<std::string, std::string> USVoteStateAndPlate(const std::vector
         }
     }
 
-    // --- plate: longest read, then frequency vote among the longest ---
-    size_t maxLen = 0;
-    for (const auto& r : results) maxLen = std::max(maxLen, r.licensePlate.size());
-    std::vector<std::string> longest;
-    for (const auto& r : results) {
-        if (r.licensePlate.size() == maxLen) longest.push_back(r.licensePlate);
+    // --- plate: most plate-like read, then frequency vote among the best ---
+    // "Longest read" used to fix a truncated single-frame OCR, but a slogan read
+    // as "GRANDCANYONSTATE" (16 chars) always beat the real "INVIONE" (7 chars).
+    // Score each read and keep only those near the best score before voting, so
+    // a slogan never wins on length alone while still preferring the more
+    // complete of two genuine plate reads.
+    int plateBest = std::numeric_limits<int>::min();
+    std::vector<int> plateScores(results.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        plateScores[i] = USPlateTextScore(results[i].licensePlate, g_labels);
+        plateBest = std::max(plateBest, plateScores[i]);
     }
-    if (longest.size() == 1) {
-        selectedPlate = longest[0];
-    } else if (!longest.empty()) {
+    const int scoreWindow = 20;  // tolerate one trailing glyph / scale wobble
+    std::vector<std::string> bestReads;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (plateBest - plateScores[i] <= scoreWindow) {
+            bestReads.push_back(results[i].licensePlate);
+        }
+    }
+    if (bestReads.size() == 1) {
+        selectedPlate = bestReads[0];
+    } else if (!bestReads.empty()) {
         std::unordered_map<std::string, int> count;
-        for (const auto& p : longest) count[p]++;
+        for (const auto& p : bestReads) count[p]++;
         int best = 0;
         for (const auto& kv : count) {
             if (kv.second > best) { best = kv.second; selectedPlate = kv.first; }
