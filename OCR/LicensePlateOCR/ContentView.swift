@@ -3,10 +3,11 @@
 
  Abstract:
  Redesigned UI (see Mockups/plate-ocr-demo-redesign.html): a clean header with a
- settings gear, a sliding source segmented control (Camera / Photos / Video), an inline
- Fast / Accurate mode toggle, a dark rounded preview with the SDK's aligned detection
- overlay, and German-plate result cards. Advanced controls (input channel, enhancement,
- detector thresholds) moved into a bottom sheet.
+ region (DE/US) dropdown, a sliding source segmented control (Camera / Photos / Video),
+ an inline Fast / Accurate mode toggle, a dark rounded preview with the SDK's aligned
+ detection overlay, and German-plate result cards. Advanced controls (input channel,
+ enhancement, detector thresholds) live in a bottom sheet that is no longer exposed
+ by a header button.
 
  IMPORTANT — detection/overlay alignment:
  The image overlay (`PlateQuadOverlay`) still maps normalized detection boxes onto the
@@ -399,8 +400,10 @@ struct ContentView: View {
                         Button {
                             withAnimation { plateRegion = region }
                         } label: {
-                            Label(region.menuTitle,
-                                  systemImage: region == plateRegion ? "checkmark" : "car.fill")
+                            // Plain text only: no leading icon and a compact type
+                            // size, so the dropdown stays a lightweight switcher.
+                            Text(region.menuTitle)
+                                .font(.subheadline)
                         }
                     }
                 } label: {
@@ -414,15 +417,9 @@ struct ContentView: View {
                     .contentShape(Rectangle())
                 }
                 Spacer(minLength: 0)
-                Button {
-                    withAnimation { showSettings = true }
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 38, height: 38)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-                }
+                // Settings gear intentionally hidden. The sheet itself is kept
+                // (and its bindings stay valid) so it can be re-exposed later
+                // without touching the SDK tunables it drives.
             }
             SourceSegment(selection: $source)
                 .frame(maxWidth: .infinity)
