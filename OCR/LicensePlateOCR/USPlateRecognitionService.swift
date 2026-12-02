@@ -53,6 +53,9 @@ struct USPlateReading: Sendable {
     let text: String
     let confidence: Float
     let boundingBox: CGRect
+    /// The real plate crop (in the SDK's pixel space), used for the history
+    /// thumbnail instead of a synthetic German-plate placeholder.
+    let plateImage: CGImage?
 }
 
 /// Minimal contract the app needs from the US SDK. Kept separate from the SDK type so
@@ -103,6 +106,7 @@ import OCRSDK
 /// `processPixelBuffer:completion:` and the `OCRPlateResult` class.
 final class USPlateSDKBridge: USPlateSDKBridging, @unchecked Sendable {
     private let sdk = OCRSDK()
+    private let context = CIContext(options: nil)
 
     func recognize(_ buffer: CVPixelBuffer, useCenterCrop: Bool) async throws -> [USPlateReading] {
         let box = OneShotContinuation<[USPlateReading]>()
@@ -124,10 +128,30 @@ final class USPlateSDKBridge: USPlateSDKBridging, @unchecked Sendable {
                         box.finish(.failure(error))
                         return
                     }
-                    let readings = (results ?? []).map {
-                        USPlateReading(text: $0.text ?? "",
-                                       confidence: $0.confidence,
-                                       boundingBox: $0.boundingBox)
+                    // Crop each reported plate box out of the input frame so the
+                    // history list can show the real plate instead of a placeholder.
+                    // The SDK box is in pixel coordinates with a top-left origin;
+                    // CIImage uses a bottom-left origin, so flip Y when cropping.
+                    let ciImage = CIImage(cvPixelBuffer: buffer)
+                    let bufferSize = CGSize(width: CVPixelBufferGetWidth(buffer),
+                                            height: CVPixelBufferGetHeight(buffer))
+                    let readings: [USPlateReading] = (results ?? []).map {
+                        let box = $0.boundingBox
+                        var plateCG: CGImage?
+                        if box.width > 4, box.height > 4,
+                           box.minX >= 0, box.minY >= 0,
+                           box.maxX <= bufferSize.width, box.maxY <= bufferSize.height {
+                            let ciRect = CGRect(x: box.minX,
+                                                y: bufferSize.height - box.maxY,
+                                                width: box.width,
+                                                height: box.height)
+                            let cropped = ciImage.cropped(to: ciRect)
+                            plateCG = context.createCGImage(cropped, from: ciRect)
+                        }
+                        return USPlateReading(text: $0.text ?? "",
+                                              confidence: $0.confidence,
+                                              boundingBox: box,
+                                              plateImage: plateCG)
                     }
                     box.finish(.success(readings))
                 }
@@ -285,7 +309,8 @@ final class USPlateRecognitionService: LicensePlateRecognizing, @unchecked Senda
                                                    width: reading.boundingBox.width / width,
                                                    height: reading.boundingBox.height / height),
                                imageSize: size,
-                               candidates: [])
+                               candidates: [],
+                               correctedPlateImage: reading.plateImage)
         }
         // The US SDK does not expose raw detections; report none so the diagnostics
         // panel stays honest about where each result came from.

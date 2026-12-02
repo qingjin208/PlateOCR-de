@@ -1359,8 +1359,10 @@ Mat darkenLicenseText(const Mat& src) {
  */
 std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat img, std::string output_img_path,
                                                                       std::vector<std::string> &res_txt,
-                                                                      std::vector<std::vector<int>>* plateBoxOut) {
+                                                                      std::vector<std::vector<int>>* plateBoxOut,
+                                                                      cv::Mat* plateCropOut) {
     if (plateBoxOut) plateBoxOut->clear();
+    if (plateCropOut) plateCropOut->release();
     // 1. 验证图片有效性
     if (img.empty() || img.channels() != 3) {
         return {"", 0.0, "", 0};
@@ -1572,6 +1574,11 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
         try {
             // 1. 用合并后的box裁剪旋转区域
             cv::Mat merged_crop = GetRotateCropImage(img_copy, merged_box);
+            // Publish the perspective-corrected plate close-up. The original demo
+            // classified the state from the user-drawn plate box (a plate close-up),
+            // not from a background-heavy ROI — use the same crop here for both the
+            // classifier input and the history thumbnail.
+            if (plateCropOut && !merged_crop.empty()) *plateCropOut = merged_crop.clone();
             // 2. 灰度化→三通道BGR（与原有预处理逻辑一致）
             cv::Mat merged_gray;
             cv::cvtColor(merged_crop, merged_gray, cv::COLOR_BGR2GRAY);
@@ -1638,7 +1645,8 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
  */
 std::tuple<cv::Mat, std::vector<std::string>> Pipeline::Process(cv::Mat img, std::string output_img_path,
                                                                 std::vector<std::string> &res_txt,
-                                                                std::vector<std::vector<int>>* plateBoxOut) {
+                                                                std::vector<std::vector<int>>* plateBoxOut,
+                                                                cv::Mat* plateCropOut) {
     int use_direction_classify = int(Config_["use_direction_classify"]); // NOLINT
 
     // 存储识别结果
@@ -1654,11 +1662,14 @@ std::tuple<cv::Mat, std::vector<std::string>> Pipeline::Process(cv::Mat img, std
     // 在此进行车牌的预处理，如噪音去除、校正等（这里不进行具体实现）
     
     // 2. 车牌州名处理
-    // 2.1 分类
-    auto [labels, scores] = categorizeImage(img);
-    
-    // 使用OCR进行二次检测
-    auto [provisionalOCRStateName,provisionalOCRStateNameScores, provisionalOCRLicensePlateName,provisionalOCRLincensePlateArea] = OCRImages(img,output_img_path,res_txt,plateBoxOut);
+    // 2.1 OCR first: it also yields the perspective-corrected plate close-up,
+    //     which is the input the state classifier was trained on in the original
+    //     demo (a plate close-up inside the user box), not a background-heavy ROI.
+    auto [provisionalOCRStateName,provisionalOCRStateNameScores, provisionalOCRLicensePlateName,provisionalOCRLincensePlateArea] = OCRImages(img,output_img_path,res_txt,plateBoxOut,plateCropOut);
+
+    // 2.2 分类：优先用 OCR 裁出的车牌特写，OCR 无框时回退整图。
+    cv::Mat classifyInput = (plateCropOut && !plateCropOut->empty()) ? *plateCropOut : img;
+    auto [labels, scores] = categorizeImage(classifyInput);
     
     // 判断分类结果的置信度
     if (scores[0] > 0.1 && scores[0]>(scores[1]*2)) {
@@ -1834,7 +1845,11 @@ std::vector<PlateRecognition> Pipeline::ProcessAll(cv::Mat img, int sampleCount)
         std::vector<std::string> resTxt;
         cv::Mat visualized;
         std::vector<std::vector<int>> readBox;
-        std::tie(visualized, resTxt) = this->Process(sample, "ocr_result.jpg", resTxt, &readBox);
+        cv::Mat plateCrop;
+        // Pass a crop sink so Process can classify the state from the plate
+        // close-up (not the background-heavy ROI) — this is what makes the
+        // state name stable across the scale-variant reads.
+        std::tie(visualized, resTxt) = this->Process(sample, "ocr_result.jpg", resTxt, &readBox, &plateCrop);
         if (resTxt.size() < 5) continue;
 
         ResultData d;

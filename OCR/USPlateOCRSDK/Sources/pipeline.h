@@ -60,11 +60,13 @@ public:
   
   std::tuple<cv::Mat, std::vector<std::string>> Process(cv::Mat srcimg, std::string output_img_path,
                   std::vector<std::string> &res_txt,
-                  std::vector<std::vector<int>>* plateBoxOut = nullptr);
-    
+                  std::vector<std::vector<int>>* plateBoxOut = nullptr,
+                  cv::Mat* plateCropOut = nullptr);
+
   std::tuple<std::string,double, std::string,int> OCRImages(cv::Mat img, std::string output_img_path,
                                                                         std::vector<std::string> &res_txt,
-                                                                        std::vector<std::vector<int>>* plateBoxOut = nullptr);
+                                                                        std::vector<std::vector<int>>* plateBoxOut = nullptr,
+                                                                        cv::Mat* plateCropOut = nullptr);
 
   /// External-frame entry: runs the full iOS pipeline (YOLO plate box is applied
   /// by the caller; this receives the plate ROI) and returns app-facing results.

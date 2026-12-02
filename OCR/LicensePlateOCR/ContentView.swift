@@ -1188,23 +1188,24 @@ private struct PlateCardView: View {
             RoundedRectangle(cornerRadius: 4)
                 .fill(color)
                 .frame(width: 8, height: 44)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    CorrectedPlateView(cgImage: result.correctedPlateImage,
-                                       text: result.text)
-                    Spacer(minLength: 0)
-                    // The recognized reading itself, prominent: the corrected image alone
-                    // does not communicate what OCR actually decided.
-                    Text(result.text)
-                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                        .minimumScaleFactor(0.6)
-                        .lineLimit(1)
-                    Text("#\(index)").font(.caption).foregroundStyle(.secondary)
+            CorrectedPlateView(cgImage: result.correctedPlateImage,
+                               text: result.text)
+                .frame(width: 132)
+            VStack(alignment: .leading, spacing: 4) {
+                // Keep the full reading visible — a long US "State PLATE" string
+                // must not be clipped to "California AD..." by competing metadata.
+                Text(result.text)
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                HStack(spacing: 8) {
+                    Text("#\(index)").font(.caption2).foregroundStyle(.secondary)
                     if result.votes > 1 {
-                        // Sampled video frames that agreed on this reading.
                         Text("\(result.votes) frames").font(.caption2).foregroundStyle(.tertiary)
                     }
-                    Text("\(Int(result.confidence * 100))%").font(.caption).foregroundStyle(.secondary)
+                    Text("\(Int(result.confidence * 100))%")
+                        .font(.caption2).foregroundStyle(.secondary)
                 }
                 ConfidenceBar(value: result.confidence)
                 if result.candidates.count > 1 {
@@ -1285,31 +1286,27 @@ private struct HistoryCardView: View {
             RoundedRectangle(cornerRadius: 4)
                 .fill(color)
                 .frame(width: 8, height: 44)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    // Only the perspective-corrected plate image is shown in the history
-                    // list. The OCR-engine input (post-cleaning/enhancement) and its caption
-                    // were diagnostic-only and are intentionally omitted here.
-                    CorrectedPlateView(cgImage: entry.result.correctedPlateImage,
-                                       text: entry.result.text)
-                        .frame(width: 160)
-                    Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        // The recognized reading itself, prominent: the corrected image alone
-                        // does not communicate what OCR actually decided.
-                        Text(entry.result.text)
-                            .font(.system(size: 15, weight: .semibold, design: .monospaced))
-                            .minimumScaleFactor(0.6)
-                            .lineLimit(1)
-                        Text(CameraResultsView.timeFormatter.string(from: entry.date))
-                            .font(.caption).foregroundStyle(.secondary)
-                        // Agreeing frames / all frames that saw this plate: the reading is
-                        // the majority vote, so `5/6` means one frame disagreed.
-                        Text("\(entry.votes)/\(entry.totalVotes) frames")
-                            .font(.caption2).foregroundStyle(.tertiary)
-                    }
+            // Real plate crop on the left; the recognized text gets its own line
+            // so a long US reading ("California ADD0515") is never truncated by a
+            // competing timestamp/percentage in the same row.
+            CorrectedPlateView(cgImage: entry.result.correctedPlateImage,
+                               text: entry.result.text)
+                .frame(width: 132)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.result.text)
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .minimumScaleFactor(0.7)
+                    // Let the full reading wrap instead of hiding it behind "...".
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                HStack(spacing: 8) {
                     Text("\(Int(entry.result.confidence * 100))%")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("\(entry.votes)/\(entry.totalVotes) frames")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                    Spacer(minLength: 0)
+                    Text(CameraResultsView.timeFormatter.string(from: entry.date))
+                        .font(.caption2).foregroundStyle(.tertiary)
                 }
                 ConfidenceBar(value: entry.result.confidence)
             }
