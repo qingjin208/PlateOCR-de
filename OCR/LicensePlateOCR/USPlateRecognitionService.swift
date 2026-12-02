@@ -319,6 +319,16 @@ private final class USPlateFrameVoter: @unchecked Sendable {
     /// Digit/letter pairs PaddleOCR confuses on US plates. Same spirit as the German
     /// position-aware folding, but applied to the whole alphanumeric number (US plates
     /// have no district/code split).
+    /// Last line of defence for one-off garbage: dealer-frame text (phone numbers,
+    /// ".com" URLs) sometimes survives OCR as a clean-looking token. A US plate is
+    /// 3-8 alphanumeric characters; a longer string or a 7+ digit run is not one.
+    private static func isPlausiblePlate(_ plate: String) -> Bool {
+        let count = plate.count
+        if count < 3 || count > 8 { return false }
+        if count >= 7 && plate.allSatisfy({ $0.isNumber }) { return false }
+        return true
+    }
+
     private static func foldPlate(_ plate: String) -> String {
         String(plate.map { ch in
             switch ch {
@@ -345,6 +355,8 @@ private final class USPlateFrameVoter: @unchecked Sendable {
         // plate that left the frame must not keep being reported from old votes.
         let currentStart = samples.count
         for reading in readings {
+            guard let sig = Self.signature(reading.text),
+                  Self.isPlausiblePlate(sig.plate) else { continue }
             samples.append(Sample(text: reading.text,
                                   confidence: reading.confidence,
                                   boundingBox: reading.boundingBox,

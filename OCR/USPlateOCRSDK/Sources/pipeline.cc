@@ -1146,32 +1146,44 @@ static int USPlateTextScore(const std::string& raw,
                             const std::vector<std::string>& stateLabels) {
     std::string cleaned;
     int spaces = 0;
+    int digitCount = 0;
+    bool hasPunctuation = false;  // . ( ) / @ etc. — frame text, never a plate
     for (unsigned char ch : raw) {
         if (std::isalnum(ch)) {
             cleaned.push_back((char)std::toupper(ch));
+            if (std::isdigit(ch)) ++digitCount;
         } else if (ch == ' ' || ch == '\t') {
             ++spaces;
+        } else {
+            hasPunctuation = true;
         }
     }
     if (cleaned.empty()) return -100000;
     const int len = (int)cleaned.size();
 
+    // Hard rejects. A US plate is <=8 alphanumeric characters. Dealer frames,
+    // phone numbers and URLs are longer and/or carry punctuation — with only a
+    // soft penalty they won a photographed-off-a-monitor plate (the frame text
+    // "(708) 409-0185" / "EUROPEAN-AUTO.COM" was reported as the plate). Callers
+    // skip any line scoring <= -50000 entirely.
+    if (len > 10) return -100000;
+    if (hasPunctuation) return -100000;
+    if (digitCount == len && len >= 7) return -100000;  // phone / ZIP+4
+
     int score = 0;
     if (len >= 5 && len <= 8) score += 100;        // canonical plate number
     else if (len >= 3 && len < 5) score += 20;     // short but possible
-    else if (len > 8 && len <= 10) score -= 20;    // long vanity / dotted
-    else score -= 200;                             // slogan or tiny sticker
+    else if (len <= 10) score -= 20;               // long vanity
+    else score -= 200;
 
     if (spaces >= 2) score -= 150;                 // "GRAND CANYON STATE"
     else if (spaces == 1) score -= 10;             // "ABC 1234" is legitimate
 
-    bool hasDigit = false, hasAlpha = false;
-    for (char c : cleaned) {
-        if (std::isdigit((unsigned char)c)) hasDigit = true;
-        else hasAlpha = true;
-    }
+    const bool hasDigit = digitCount > 0;
+    const bool hasAlpha = digitCount < len;
     if (hasDigit && hasAlpha) score += 60;         // mixed alnum: strongest
     else if (hasDigit) score += 10;
+    else if (len >= 5) score -= 20;                // all-letter slogans/vanity
 
     // An exact state name is the printed state, never the plate number.
     for (const auto& label : stateLabels) {
@@ -1179,7 +1191,7 @@ static int USPlateTextScore(const std::string& raw,
         for (unsigned char ch : label) {
             if (std::isalnum(ch)) upper.push_back((char)std::toupper(ch));
         }
-        if (!upper.empty() && cleaned == upper) { score -= 500; break; }
+        if (!upper.empty() && cleaned == upper) return -100000;
     }
     return score;
 }
@@ -1540,6 +1552,56 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
         }
     }
 
+    // When a plate is photographed off a monitor, the detector often finds only
+    // the high-contrast dealer frame (phone / URL) and misses the red-on-white
+    // number. The hard rejects above discard that frame text, so without a
+    // fallback the frame would have no plate candidate at all. Add one synthetic
+    // candidate from a direct OCR of the ROI's central band — only if no detected
+    // line already looks like a plate, so normal frames are unchanged.
+    int syntheticIdx = -1;
+    bool hasPlateLikeLine = false;
+    for (const auto& t : recognizedTexts) {
+        if (USPlateTextScore(t.text, g_labels) >= 60) { hasPlateLikeLine = true; break; }
+    }
+    if (!hasPlateLikeLine && !img_copy.empty()
+        && img_copy.cols >= 48 && img_copy.rows >= 24) {
+        const int bandX0 = (int)(img_copy.cols * 0.08f);
+        const int bandX1 = (int)(img_copy.cols * 0.92f);
+        const int bandY0 = (int)(img_copy.rows * 0.18f);
+        const int bandY1 = (int)(img_copy.rows * 0.82f);
+        if (bandX1 - bandX0 >= 32 && bandY1 - bandY0 >= 12) {
+            cv::Mat band = img_copy(cv::Rect(bandX0, bandY0,
+                                             bandX1 - bandX0, bandY1 - bandY0));
+            int bandTargetH = (band.rows / 32) * 32;
+            if (bandTargetH <= 0) bandTargetH = 32;
+            const float bandRatio = (float)bandTargetH / band.rows;
+            int bandTargetW = (int)(band.cols * bandRatio);
+            if (bandTargetW <= 0) bandTargetW = 1;
+            cv::Mat bandResized, bandEnhanced;
+            cv::resize(band, bandResized, cv::Size(bandTargetW, bandTargetH));
+            bandEnhanced = darkenLicenseText(bandResized);
+            auto bandRes = recPredictor_->Predict(bandEnhanced, nullptr, nullptr,
+                                                  nullptr, charactor_dict_);
+            if (!bandRes.first.empty()
+                && USPlateTextScore(bandRes.first, g_labels) >= 60) {
+                std::vector<std::vector<int>> bandBox = {
+                    {bandX0, bandY0}, {bandX1, bandY0},
+                    {bandX1, bandY1}, {bandX0, bandY1}
+                };
+                syntheticIdx = (int)recognizedTexts.size();
+                recognizedTexts.push_back({
+                    bandRes.first, bandRes.second, bandBox,
+                    (float)((bandX1 - bandX0) * (bandY1 - bandY0)),
+                    (float)(bandY1 - bandY0),
+                    cv::Point2f((bandX0 + bandX1) / 2.f, (bandY0 + bandY1) / 2.f),
+                    false
+                });
+                std::cout << "[OCRSDK-US] synthetic center-band OCR: "
+                          << bandRes.first << std::endl;
+            }
+        }
+    }
+
     // 3. 核心逻辑：找主车牌区域→找匹配的分段区域→合并box→重新识别完整车牌
     std::string licensePlate = "";
     float total_license_area = 0.0f;
@@ -1553,6 +1615,8 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
     int bestPlateScore = std::numeric_limits<int>::min();
     for (size_t i = 0; i < recognizedTexts.size(); i++) {
         const int textScore = USPlateTextScore(recognizedTexts[i].text, g_labels);
+        // -100000 is the hard-reject sentinel (frame text / phone / URL).
+        if (textScore <= -50000) continue;
         if (textScore > bestPlateScore) {
             bestPlateScore = textScore;
             max_area_idx = (int)i;
@@ -1569,12 +1633,15 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
     // 这里用"同基线 + 高度接近 + 水平相邻 + 合并后长宽比仍像车牌"做门控，
     // 可以连续吞进多个分段；州名文字通常更矮/更高，不会被误并。
     std::vector<int> plateIndices;
+    // A synthetic center-band candidate already covers the whole number row;
+    // merging text lines into it could swallow frame text again.
+    const bool mainIsSynthetic = (max_area_idx == syntheticIdx);
     if (main_license != nullptr) {
         plateIndices.push_back(max_area_idx);
         main_license->is_license = true;
         // At most 6 segments: a US plate has <=8 characters, so this is enough
         // and bounds the work when det returns a noisy field of text boxes.
-        for (int pass = 0; pass < 6; ++pass) {
+        for (int pass = 0; pass < (mainIsSynthetic ? 0 : 6); ++pass) {
             float ux0 = std::numeric_limits<float>::max();
             float uy0 = std::numeric_limits<float>::max();
             float ux1 = -std::numeric_limits<float>::max();
@@ -1714,9 +1781,17 @@ std::tuple<std::string, double, std::string, int> Pipeline::OCRImages(cv::Mat im
 
             // 5. 重新执行OCR识别（得到完整车牌）
             auto merged_res = recPredictor_->Predict(merged_enhanced, nullptr, nullptr, nullptr, charactor_dict_);
-            licensePlate = merged_res.first; // 最终车牌结果
+            // The second pass can degrade a good reading (it re-crops the merged
+            // quad at a different scale). Keep the original when its plate-like
+            // score is clearly better — a bad re-read was what produced
+            // "OHENKC" / "YOAIIA" for a photographed plate.
+            const int reScore = USPlateTextScore(merged_res.first, g_labels);
+            const int mainScore = USPlateTextScore(main_license->text, g_labels);
+            licensePlate = (reScore >= mainScore - 20) ? merged_res.first
+                                                       : main_license->text;
             std::cout << "\n合并后车牌识别结果: " << licensePlate
-                      << " (置信度: " << merged_res.second << ")" << std::endl;
+                      << " (置信度: " << merged_res.second
+                      << ", rescore=" << reScore << ", main=" << mainScore << ")" << std::endl;
         } catch (...) {
             // 若合并识别失败， fallback到主区域原始识别结果
             licensePlate = main_license->text;
