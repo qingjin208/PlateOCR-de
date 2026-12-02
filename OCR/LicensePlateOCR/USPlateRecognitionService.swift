@@ -146,9 +146,9 @@ final class USPlateSDKBridge: USPlateSDKBridging, @unchecked Sendable {
                                                 width: box.width,
                                                 height: box.height)
                             let cropped = ciImage.cropped(to: ciRect)
-                            plateCG = context.createCGImage(cropped, from: ciRect)
+                            plateCG = self.context.createCGImage(cropped, from: ciRect)
                         }
-                        return USPlateReading(text: $0.text ?? "",
+                        return USPlateReading(text: $0.text,
                                               confidence: $0.confidence,
                                               boundingBox: box,
                                               plateImage: plateCG)
