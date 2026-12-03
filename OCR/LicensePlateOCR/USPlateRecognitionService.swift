@@ -431,6 +431,118 @@ private final class USPlateFrameVoter: @unchecked Sendable {
         return output
     }
 
+    /// Offline batch vote for a finite set of readings — the several views of a
+    /// still photo, or every sampled frame of a video. Unlike `vote`, there is no
+    /// wall-clock window and no "only emit groups seen in the current frame" rule:
+    /// every group is a candidate. State and number are tallied independently
+    /// after US glyph folding, so a one-glyph wobble cannot split the tally the
+    /// way the German `PlateVoteAggregator` (full-text key) does.
+    static func consolidate(_ readings: [USPlateReading],
+                            minimumVotes: Int = 1,
+                            limit: Int? = nil) -> [USPlateReading] {
+        struct Group {
+            var members: [Int] = []
+            var box: CGRect
+        }
+        var groups: [Group] = []
+        for (index, sample) in readings.enumerated() {
+            guard let sig = signature(sample.text), isPlausiblePlate(sig.plate) else { continue }
+            var target: Int?
+            for g in groups.indices {
+                let overlap = iou(sample.boundingBox, groups[g].box)
+                var near = false
+                for memberIndex in groups[g].members {
+                    guard let memberSig = signature(readings[memberIndex].text) else { continue }
+                    if memberSig.state == sig.state,
+                       levenshtein(memberSig.plate, sig.plate) <= 1 {
+                        near = true
+                        break
+                    }
+                }
+                if overlap >= 0.3 || near { target = g; break }
+            }
+            if let g = target {
+                groups[g].members.append(index)
+                groups[g].box = smooth(groups[g].box, sample.boundingBox)
+            } else {
+                groups.append(Group(members: [index], box: sample.boundingBox))
+            }
+        }
+
+        struct Winner {
+            let reading: USPlateReading
+            let votes: Int
+            let box: CGRect
+            let quality: Int
+        }
+        var winners: [Winner] = []
+        for group in groups {
+            var stateTally: [String: Int] = [:]
+            var plateTally: [String: Int] = [:]
+            var bestByText: [String: USPlateReading] = [:]
+            for index in group.members {
+                let sample = readings[index]
+                guard let sig = signature(sample.text) else { continue }
+                let weight = 1 + max(0, quality(sig.plate) / 100)
+                stateTally[sig.state, default: 0] += weight
+                plateTally[sig.plate, default: 0] += weight
+                if bestByText[sample.text].map({ sample.confidence > $0.confidence }) ?? true {
+                    bestByText[sample.text] = sample
+                }
+            }
+            guard let state = bestKey(stateTally), let plate = bestKey(plateTally) else { continue }
+            let representative = bestByText.values
+                .filter { sample in
+                    guard let sig = signature(sample.text) else { return false }
+                    return sig.state == state && sig.plate == plate
+                }
+                .max { $0.confidence < $1.confidence }
+            guard let rep = representative else { continue }
+            winners.append(Winner(reading: rep,
+                                  votes: group.members.count,
+                                  box: group.box,
+                                  quality: quality(plate)))
+        }
+        winners.sort { a, b in
+            if a.votes != b.votes { return a.votes > b.votes }
+            if a.quality != b.quality { return a.quality > b.quality }
+            return a.reading.confidence > b.reading.confidence
+        }
+        let filtered = winners.filter { $0.votes >= minimumVotes }
+        let limited = limit.map { Array(filtered.prefix($0)) } ?? filtered
+        return limited.map { winner in
+            USPlateReading(text: winner.reading.text,
+                           confidence: winner.reading.confidence,
+                           boundingBox: winner.box,
+                           plateImage: winner.reading.plateImage)
+        }
+    }
+
+    /// Deterministic argmax: highest tally, then highest text quality, then lexical.
+    private static func bestKey(_ tally: [String: Int]) -> String? {
+        tally.max { a, b in
+            if a.value != b.value { return a.value < b.value }
+            let qa = quality(a.key), qb = quality(b.key)
+            if qa != qb { return qa < qb }
+            return a.key < b.key
+        }?.key
+    }
+
+    /// Mirrors the C++ `USPlateTextScore`: a canonical US plate number is 5-8
+    /// mixed alphanumeric characters. Used only to weight votes and break ties,
+    /// never to reject a reading (`isPlausiblePlate` is the gate for that).
+    private static func quality(_ plate: String) -> Int {
+        let cleaned = plate.uppercased().filter { $0.isLetter || $0.isNumber }
+        let len = cleaned.count
+        var score = 0
+        if len >= 5 && len <= 8 { score += 100 }
+        else if len >= 3 { score += 20 }
+        else { score -= 100 }
+        let digits = cleaned.filter { $0.isNumber }.count
+        if digits > 0 && digits < len { score += 60 }
+        return score
+    }
+
     private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
         let intersection = a.intersection(b)
         guard !intersection.isNull, intersection.width > 0, intersection.height > 0 else { return 0 }
@@ -530,6 +642,144 @@ final class USPlateRecognitionService: LicensePlateRecognizing, @unchecked Senda
         return PlateFrameResult(detections: [], plates: plates, imageSize: size)
     }
 
+    /// Photos: a still has no temporal frames to vote on, so reproduce the live
+    /// camera's two accuracy ingredients synthetically — run the SDK over two
+    /// independent views of the same image, then batch-vote their readings with
+    /// the same US-aware voter the camera uses.
+    ///
+    /// View 1 is the whole frame (tiled YOLO, the plate can be anywhere). View 2
+    /// is the demo's centre 2:1 strip — the exact input distribution the US YOLO
+    /// verifier was trained on and the main reason live recognition is accurate.
+    /// The SDK maps both views' boxes back into full-frame coordinates, so they
+    /// share one coordinate space and can be voted together with no remapping.
+    func recognizeStill(_ buffer: CVPixelBuffer) async throws -> PlateFrameResult {
+        let width = CGFloat(CVPixelBufferGetWidth(buffer))
+        let height = CGFloat(CVPixelBufferGetHeight(buffer))
+        guard width > 0, height > 0 else {
+            throw LicensePlateError.invalidInput("The US SDK received an empty frame")
+        }
+        let size = CGSize(width: width, height: height)
+
+        // The whole-frame view is mandatory: a plate off-centre is invisible to
+        // the 2:1 strip. The strip is a best-effort second opinion (its callback
+        // may fail while the first view still produced a usable reading).
+        var readings = try await bridge.recognize(buffer, useCenterCrop: false)
+        let stripReadings = (try? await bridge.recognize(buffer, useCenterCrop: true)) ?? []
+        readings.append(contentsOf: stripReadings)
+
+        // Both views observe the SAME still, and the US pipeline emits a single
+        // plate per view. Converge on the strongest group: a 5-8 char mixed
+        // reading outranks a stray long/all-letter frame-text read, so the
+        // "correct reading appeared, final answer is wrong" case is resolved.
+        let winners = USPlateFrameVoter.consolidate(readings, limit: 1)
+        return PlateFrameResult(detections: [],
+                                plates: Self.makePlateResults(winners, size: size),
+                                imageSize: size)
+    }
+
+    /// One sampled video frame. The live camera is accurate because it feeds the
+    /// US YOLO verifier a 2:1 centre strip — its training distribution. Extracted
+    /// video frames used the whole frame instead, where the tiled verifier emits
+    /// out-of-distribution hits (bumper bands) and misses small plates.
+    ///
+    /// Run BOTH views and return all their readings. A recorded clip has no
+    /// user-aimed centre box, so the plate may sit anywhere: short-circuiting on
+    /// the strip would let one bumper-band misread permanently hide the real
+    /// plate. The whole-frame view (5 scale variants) stays the primary one; the
+    /// strip is a cheap second opinion (1 sample, ~20% extra cost). Cross-frame
+    /// correction is deliberately NOT applied here — `consolidateVideo` votes
+    /// over the whole clip in one batch, which is what a finite offline pass needs.
+    func recognizeVideoFrame(_ buffer: CVPixelBuffer) async throws -> PlateFrameResult {
+        let width = CGFloat(CVPixelBufferGetWidth(buffer))
+        let height = CGFloat(CVPixelBufferGetHeight(buffer))
+        guard width > 0, height > 0 else {
+            throw LicensePlateError.invalidInput("The US SDK received an empty frame")
+        }
+        let size = CGSize(width: width, height: height)
+
+        var readings = try await bridge.recognize(buffer, useCenterCrop: false)
+        let stripReadings = (try? await bridge.recognize(buffer, useCenterCrop: true)) ?? []
+        readings.append(contentsOf: stripReadings)
+        return PlateFrameResult(detections: [],
+                                plates: Self.makePlateResults(readings, size: size),
+                                imageSize: size)
+    }
+
+    /// Converts SDK pixel-space readings into normalized `PlateResult`s, clamping
+    /// a degenerate crop's NaN/inf confidence so UI formatting can never trap.
+    private static func makePlateResults(_ readings: [USPlateReading],
+                                         size: CGSize) -> [PlateResult] {
+        guard size.width > 0, size.height > 0 else { return [] }
+        return readings.map { reading -> PlateResult in
+            let raw = reading.confidence
+            let confidence: Float = raw.isFinite ? min(Float(1), max(Float(0), raw)) : Float(0)
+            let box = reading.boundingBox
+            return PlateResult(text: reading.text,
+                               confidence: confidence,
+                               boundingBox: CGRect(x: box.minX / size.width,
+                                                   y: box.minY / size.height,
+                                                   width: box.width / size.width,
+                                                   height: box.height / size.height),
+                               imageSize: size,
+                               candidates: [],
+                               correctedPlateImage: reading.plateImage)
+        }
+    }
+
+    /// US-only video aggregation, replacing `PlateVoteAggregator.consolidateVideo`.
+    ///
+    /// The German aggregator keys votes on the FULL text string, links "same car"
+    /// through `GermanPlateValidator.cityCode`, and drops any group with fewer
+    /// than `minimumFrames=2` sightings unless confidence >= 0.85. A US confidence
+    /// is a STATE-CLASSIFIER score (commonly 0.3-0.6), so that gate silently threw
+    /// away correct single sightings — the "many detections, no result" symptom —
+    /// while a one-glyph wobble in `"California 8G0R834"` opened a new track and
+    /// split the vote. State and number are tallied independently after US glyph
+    /// folding here, exactly like the verified live-camera voter.
+    static func consolidateVideo(_ samples: [PlateVideoSample]) -> [PlateResult] {
+        var readings: [USPlateReading] = []
+        var size = CGSize.zero
+        for sample in samples {
+            let w = sample.imageSize.width
+            let h = sample.imageSize.height
+            guard w > 0, h > 0 else { continue }
+            if size.width == 0 { size = sample.imageSize }
+            for plate in sample.plates {
+                let b = plate.boundingBox
+                readings.append(USPlateReading(
+                    text: plate.text,
+                    confidence: plate.confidence,
+                    boundingBox: CGRect(x: b.minX * w, y: b.minY * h,
+                                        width: b.width * w, height: b.height * h),
+                    plateImage: plate.correctedPlateImage))
+            }
+        }
+        guard !readings.isEmpty, size.width > 0, size.height > 0 else { return [] }
+
+        // A lone one-frame sighting is usually a misread, so prefer groups seen at
+        // least twice. But never return an empty list when the clip DID produce
+        // readings — that was the "many detections, no result" complaint, caused
+        // by the German aggregator's minimumFrames / 0.85-confidence gate.
+        var winners = USPlateFrameVoter.consolidate(readings, minimumVotes: 2)
+        if winners.isEmpty {
+            winners = USPlateFrameVoter.consolidate(readings, minimumVotes: 1)
+        }
+        return winners.map { reading -> PlateResult in
+            let raw = reading.confidence
+            let confidence: Float = raw.isFinite ? min(Float(1), max(Float(0), raw)) : Float(0)
+            let box = reading.boundingBox
+            return PlateResult(text: reading.text,
+                               confidence: confidence,
+                               boundingBox: CGRect(x: box.minX / size.width,
+                                                   y: box.minY / size.height,
+                                                   width: box.width / size.width,
+                                                   height: box.height / size.height),
+                               imageSize: size,
+                               candidates: [],
+                               correctedPlateImage: reading.plateImage)
+        }
+    }
+
     func recognize(in buffer: CVPixelBuffer,
                    orientation: CGImagePropertyOrientation,
                    mode: RecognitionMode,
@@ -545,16 +795,20 @@ final class USPlateRecognitionService: LicensePlateRecognizing, @unchecked Senda
         let frames = try await USVideoFrameSampler.sample(url: url,
                                                            maxSamples: maxSamples,
                                                            progress: progress)
-        var plates: [PlateResult] = []
-        var seen = Set<String>()
-        for frame in frames {
+        var samples: [PlateVideoSample] = []
+        for (index, frame) in frames.enumerated() {
             try Task.checkCancellation()
             let result = try await recognizeFrame(frame.buffer, orientation: .up,
                                                   mode: mode, tiled: false, onDetections: nil)
-            for plate in result.plates where seen.insert(plate.text).inserted {
-                plates.append(plate)
-            }
+            samples.append(PlateVideoSample(id: index,
+                                            time: frame.time,
+                                            imageSize: frame.size,
+                                            detections: result.detections,
+                                            plates: result.plates))
         }
-        return plates
+        // Dedup by exact text used to keep ONE frame per spelling and then show
+        // every spelling — a wobble produced several rows for the same car. Route
+        // all sampled frames through the US vote instead.
+        return Self.consolidateVideo(samples)
     }
 }

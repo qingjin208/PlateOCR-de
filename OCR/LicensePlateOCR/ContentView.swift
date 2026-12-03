@@ -758,9 +758,11 @@ struct ContentView: View {
                 // The US SDK has no still-image entry point: reuse the same buffer
                 // funnel it uses for camera frames. BGRA avoids an unnecessary 4:2:0
                 // round-trip and the pixels are already upright.
+                // Photos need the US multi-view vote: a single whole-frame read has
+                // no cross-frame correction, so also run the camera's centre 2:1
+                // strip and batch-vote both readings (state + number separately).
                 let buffer = try PlatePixelBufferFactory.makeBuffer(from: oriented, format: .bgra)
-                frame = try await usRecognizer.recognize(in: buffer, orientation: .up,
-                                                         mode: mode, tiled: false)
+                frame = try await usRecognizer.recognizeStill(buffer)
             }
             // Superseded by a newer selection: that task owns the UI state now.
             guard !Task.isCancelled else { return }
@@ -837,11 +839,11 @@ struct ContentView: View {
                 var collected: [PlateVideoSample] = []
                 for (index, frame) in frames.enumerated() {
                     try Task.checkCancellation()
-                    let result = try await usRecognizer.recognizeFrame(frame.buffer,
-                                                                        orientation: .up,
-                                                                        mode: mode,
-                                                                        tiled: false,
-                                                                        onDetections: nil)
+                    // Each video frame is read from BOTH the whole frame and the
+                    // camera's 2:1 strip (a recorded clip has no aimed centre box,
+                    // so short-circuiting on the strip could hide the real plate).
+                    // Cross-frame voting happens once over the whole clip, below.
+                    let result = try await usRecognizer.recognizeVideoFrame(frame.buffer)
                     collected.append(PlateVideoSample(id: index,
                                                       time: frame.time,
                                                       imageSize: frame.size,
@@ -857,7 +859,17 @@ struct ContentView: View {
             // reading changed at the frame edges (enter / middle / exit), and listed
             // moving-background misreads as separate plates. Spatial tracks produce one
             // row (and one cropped image) per car with a majority-voted spelling.
-            results = PlateVoteAggregator.consolidateVideo(samples)
+            //
+            // The German aggregator is unusable for US results: it votes on the full
+            // text string, matches "same car" with German city codes, and drops groups
+            // below 2 frames unless confidence >= 0.85 (a US confidence is a state
+            // classifier score, usually well below that). US mode uses the same
+            // state+number-independent vote that made the live camera accurate.
+            if plateRegion == .germany {
+                results = PlateVoteAggregator.consolidateVideo(samples)
+            } else {
+                results = USPlateRecognitionService.consolidateVideo(samples)
+            }
             lastDetectionCount = samples.reduce(0) { $0 + $1.detections.count }
             isBusy = false
         } catch is CancellationError {
