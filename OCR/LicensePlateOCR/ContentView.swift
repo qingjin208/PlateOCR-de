@@ -164,6 +164,7 @@ struct ContentView: View {
     /// Standard toolbar content. Every item carries an icon so the system moves it to the
     /// vertical axis on iPhone Duo; the title is used in the overflow menu and in the
     /// horizontal bar. Mode switcher first, then Start / Pause / Stop, then Clear History.
+    @ToolbarContentBuilder
     private var duoToolbar: some ToolbarContent {
         // Camera / Photos / Video — symbol-only in the vertical bar (fill = selected).
         ToolbarItem(placement: .topBarTrailing) {
