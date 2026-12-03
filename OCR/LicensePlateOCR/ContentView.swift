@@ -169,7 +169,14 @@ struct ContentView: View {
         let wideTraits = horizontalSizeClass == .regular
         let content = GeometryReader { geo in
             let layout = Self.resolveLayout(size: geo.size, wide: wideTraits)
-            self.rootLayout(layout, size: geo.size, topInset: geo.safeAreaInsets.top)
+            // Folded Duo: the system status bar (clock / Wi-Fi / battery) is drawn
+            // on the RIGHT screen on top of app content, so safeAreaInsets.top is
+            // 0 there. The control rail must therefore start BELOW that status
+            // area, never beside it. Derive the offset from the window height so
+            // it scales across devices; safeAreaInsets is still honoured when a
+            // device does report a real top inset.
+            let statusTop = max(geo.safeAreaInsets.top, geo.size.height * 0.22)
+            self.rootLayout(layout, size: geo.size, topInset: statusTop)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .overlay { self.settingsOverlay }
         }
@@ -201,7 +208,7 @@ struct ContentView: View {
                 if layout == .foldedRail {
                     self.controlRail(topInset: topInset)
                 } else if layout == .expandedLandscape {
-                    self.expandedRail(topInset: topInset)
+                    self.expandedRail
                 } else {
                     self.resultsPane
                 }
@@ -260,7 +267,7 @@ struct ContentView: View {
     /// Expanded landscape right screen: the same vertical source switcher and
     /// Start/Pause/Stop cluster as the folded rail, pinned under the status area
     /// (where the clock / Wi-Fi live), with the recognition list filling the rest.
-    private func expandedRail(topInset: CGFloat) -> some View {
+    private var expandedRail: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 RailSourceSegment(selection: $source)
@@ -269,12 +276,10 @@ struct ContentView: View {
             }
             .frame(width: 78)
             .frame(maxWidth: .infinity, alignment: .trailing)
-            // Track the system safe-area top (clock / Wi-Fi region) instead of a
-            // hard-coded inset, so the controls sit directly under the signal
-            // area on any Duo device. Root GeometryReader lives inside the safe
-            // area, so topInset is 0 there and 12pt gives a clean gap; if a
-            // future change ignores the safe area, topInset grows accordingly.
-            .padding(.top, topInset + 12)
+            // Expanded landscape is a wide window with its own top bar region;
+            // keep the original small gap here. The status-area offset computed
+            // in decoratedContent applies only to the folded rail.
+            .padding(.top, 12)
             .padding(.bottom, 12)
 
             ScrollView {
@@ -312,26 +317,23 @@ struct ContentView: View {
     /// three recognition buttons (Start / Pause / End) underneath it. Kept as a
     /// separate view so `rootLayout` stays small for the SwiftUI type checker.
     private func controlRail(topInset: CGFloat) -> some View {
-        // Root-cause fix: the controls must hug the status area (clock / Wi-Fi /
-        // battery), NOT be vertically centred. A fixed `padding(.top, 120)` was
-        // wrong because the folded Duo status area is taller than 120pt; `.center`
-        // was also wrong because it pushed the group into the middle of the screen
-        // and wasted the large blank area right under the signal icons. Anchoring
-        // to the system safe-area top makes the group land directly below the
-        // signal area on any device without guessing a magic number.
+        // The folded Duo right screen shows ONE column directly below the system
+        // status bar: Camera / Photos / Video, then Start / Pause / Stop. `topInset`
+        // is the status-area height passed from decoratedContent (safe-area top,
+        // with a screen-relative floor because the folded outer screen overlays its
+        // status bar on app content and reports a 0 inset here). The trailing
+        // Spacer pins the group directly under that area and leaves the rest blank.
         VStack(spacing: 10) {
             RailSourceSegment(selection: $source)
             Divider().opacity(0.35)
             // No Spacer between the switcher and Start/Pause/Stop: they stay one
-            // compact group. The trailing Spacer pins the group to the top so the
-            // space below the buttons stays empty, matching the design.
+            // compact column. The trailing Spacer keeps it just under the status
+            // area instead of letting the group drift toward the screen centre.
             CameraRailControls(controller: cameraController, source: source)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 6)
-        // Breathing room below the signal area. The root GeometryReader already
-        // lives inside the safe area, so topInset is 0 here and this is a plain
-        // 12pt gap; the term keeps it correct if the root later ignores the inset.
+        // Small gap under the clock / Wi-Fi row.
         .padding(.top, topInset + 12)
         .frame(width: 78)
         .frame(maxHeight: .infinity, alignment: .top)
