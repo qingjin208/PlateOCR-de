@@ -153,6 +153,64 @@ struct ContentView: View {
     var body: some View {
         sessionReactions
             .task { await initialSetup() }
+            // iPhone Duo (iOS 27.1 SDK): NavigationStack's toolbar is laid out in the
+            // vertical bar beside the status bar on the outer display and in landscape on
+            // the inner display. All mode / recognition controls live here as standard
+            // ToolbarItems so the system places them under the clock / Wi-Fi / camera
+            // column — custom controls are explicitly ignored by this system behaviour.
+            .toolbar { self.duoToolbar }
+    }
+
+    /// Standard toolbar content. Every item carries an icon so the system moves it to the
+    /// vertical axis on iPhone Duo; the title is used in the overflow menu and in the
+    /// horizontal bar. Mode switcher first, then Start / Pause / Stop, then Clear History.
+    private var duoToolbar: some ToolbarContent {
+        // Camera / Photos / Video — symbol-only in the vertical bar (fill = selected).
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { self.source = .camera } label: {
+                Label("Camera", systemImage: self.source == .camera ? "camera.fill" : "camera")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { self.source = .image } label: {
+                Label("Photos", systemImage: self.source == .image ? "photo.fill" : "photo")
+            }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { self.source = .video } label: {
+                Label("Video", systemImage: self.source == .video ? "video.fill" : "video")
+            }
+        }
+        // Start / Pause (Resume) / Stop — same enable rules as the old custom controls.
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                self.cameraController.liveEnabled = true
+                self.cameraController.paused = false
+            } label: {
+                Label("Start", systemImage: "camera.fill")
+            }
+            .disabled(self.source != .camera || self.cameraController.liveEnabled)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { self.cameraController.paused.toggle() } label: {
+                Label(self.cameraController.paused ? "Resume" : "Pause",
+                      systemImage: self.cameraController.paused ? "play.fill" : "pause.fill")
+            }
+            .disabled(self.source != .camera || !self.cameraController.liveEnabled)
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { self.cameraController.liveEnabled = false } label: {
+                Label("Stop", systemImage: "stop.fill")
+            }
+            .disabled(self.source != .camera || !self.cameraController.liveEnabled)
+        }
+        if !self.cameraController.recognitionHistory.isEmpty {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { self.cameraController.clearRecognitionHistory() } label: {
+                    Label("Clear History", systemImage: "trash")
+                }
+            }
+        }
     }
 
     /// Top-level chrome with three layouts (see `DuoLayout`): folded is ONE column on
@@ -170,14 +228,12 @@ struct ContentView: View {
         let wideTraits = horizontalSizeClass == .regular
         let content = GeometryReader { geo in
             let layout = Self.resolveLayout(size: geo.size, wide: wideTraits)
-            // Folded Duo: the system status bar (clock / Wi-Fi / battery) is drawn
-            // on the RIGHT screen on top of app content, so safeAreaInsets.top is
-            // 0 there. The control rail must therefore start BELOW that status
-            // area, never beside it. Derive the offset from the window height so
-            // it scales across devices; safeAreaInsets is still honoured when a
-            // device does report a real top inset.
-            let statusTop = max(geo.safeAreaInsets.top, geo.size.height * 0.22)
-            self.rootLayout(layout, size: geo.size, topInset: statusTop)
+            // No manual status-bar offset: the controls now live in the system toolbar,
+            // which lays itself out OUTSIDE the safe area and automatically avoids the
+            // status bar / camera (Apple: "Respect safe areas", iPhone Duo Tech Talk).
+            // Foreground content stays in the safe area and the system handles the
+            // asymmetric insets on each side.
+            self.rootLayout(layout, size: geo.size)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .overlay { self.settingsOverlay }
         }
@@ -197,71 +253,51 @@ struct ContentView: View {
         return size.width >= size.height ? .expandedLandscape : .expandedPortrait
     }
 
-    /// Folded = ONE column across the whole screen (no left/right split). Expanded
-    /// layouts keep the two-pane HStack. `CameraView` carries a stable `.id` so folding
-    /// / rotating never rebuilds AVCaptureVideoPreviewLayer (the old black-flash bug).
+    /// Folded = ONE scrolling column (title + picture + results); the source switcher
+    /// and recognition buttons are supplied by the system toolbar, not drawn here.
+    /// Expanded layouts keep the two-pane HStack. `CameraView` carries a stable `.id`
+    /// so folding / rotating never rebuilds AVCaptureVideoPreviewLayer (black-flash bug).
     @ViewBuilder
-    private func rootLayout(_ layout: DuoLayout, size: CGSize, topInset: CGFloat) -> some View {
+    private func rootLayout(_ layout: DuoLayout, size: CGSize) -> some View {
         if layout == .foldedRail {
-            self.foldedSingleColumn(size: size, topInset: topInset)
+            self.foldedContent(size: size)
         } else {
             VStack(spacing: 0) {
                 if layout == .expandedPortrait { self.duoTopBar }
                 HStack(spacing: 0) {
                     self.mediaPane(layout, size: size)
-                    if layout == .expandedLandscape {
-                        self.expandedRail
-                    } else {
-                        self.resultsPane
-                    }
+                    self.resultsPane
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
     }
 
-    /// Folded Duo: a SINGLE column on the whole screen — no left/right split.
-    /// From top to bottom: the system status area (clock / Wi-Fi), then the source
-    /// switcher and Start/Pause/Stop as one compact group, then the title and the
-    /// recognition picture, then the result list. Everything scrolls together.
-    private func foldedSingleColumn(size: CGSize, topInset: CGFloat) -> some View {
+    /// Folded Duo: a SINGLE scrolling column — title, recognition picture, results.
+    /// The Camera/Photos/Video switcher and Start/Pause/Stop are NOT drawn here: they
+    /// are ToolbarItems, so the system places them in the vertical bar under the status
+    /// area and reserves the matching safe-area inset for this content automatically.
+    private func foldedContent(size: CGSize) -> some View {
         ScrollView {
-            VStack(spacing: 14) {
-                // Control group directly under the status area. `topInset` is the
-                // status-area height from decoratedContent (safe-area top with a
-                // screen-relative floor for the folded outer screen, which overlays
-                // its status bar on app content).
-                VStack(spacing: 10) {
-                    RailSourceSegment(selection: $source)
-                    Divider().opacity(0.35)
-                    CameraRailControls(controller: cameraController, source: source)
-                }
-                .frame(width: 78)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.top, topInset + 8)
-
+            VStack(spacing: 16) {
                 self.regionMenu(titleFont: .title3.bold())
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Controls already live in the group above, so the preview does not
-                // repeat Start/Pause/Stop underneath it.
-                self.mediaPreview(cameraHeight: self.cameraHeight(for: .foldedRail, size: size),
-                                  showsControls: false)
+                self.mediaPreview(cameraHeight: self.cameraHeight(for: .foldedRail, size: size))
 
                 self.resultsSection
                 self.diagnosticsPanel
                 self.errorText
             }
-            .padding(.horizontal)
-            .padding(.bottom, 16)
+            .padding(.vertical)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Left-hand pane of the two expanded layouts (folded uses `foldedSingleColumn`).
-    /// Expanded landscape keeps ONLY the title + recognition picture here — the source
-    /// switcher and Start/Pause/Stop live in the right rail. Expanded portrait keeps the
-    /// full-width top bar and the transport row under the preview.
+    /// Left-hand pane of the two expanded layouts (folded uses `foldedContent`).
+    /// Always shows the title + recognition picture; the source switcher and
+    /// Start/Pause/Stop come from the system toolbar in every layout (so the preview
+    /// never draws a second copy of the transport controls).
     @ViewBuilder
     private func mediaPane(_ layout: DuoLayout, size: CGSize) -> some View {
         VStack(spacing: 0) {
@@ -271,8 +307,7 @@ struct ContentView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 4)
             }
-            self.mediaPreview(cameraHeight: self.cameraHeight(for: layout, size: size),
-                              showsControls: layout == .expandedPortrait)
+            self.mediaPreview(cameraHeight: self.cameraHeight(for: layout, size: size))
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -292,38 +327,6 @@ struct ContentView: View {
         // switcher and transport row no longer consume vertical space there.
         case .expandedLandscape: return max(220, size.height - 100)
         }
-    }
-
-    /// Expanded landscape right screen: the same vertical source switcher and
-    /// Start/Pause/Stop cluster as the folded rail, pinned under the status area
-    /// (where the clock / Wi-Fi live), with the recognition list filling the rest.
-    private var expandedRail: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 10) {
-                RailSourceSegment(selection: $source)
-                Divider().opacity(0.35)
-                CameraRailControls(controller: cameraController, source: source)
-            }
-            .frame(width: 78)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            // Expanded landscape is a wide window with its own top bar region;
-            // keep the original small gap here. The status-area offset computed
-            // in decoratedContent applies only to the folded rail.
-            .padding(.top, 12)
-            .padding(.bottom, 12)
-
-            ScrollView {
-                VStack(spacing: 16) {
-                    self.resultsSection
-                    self.diagnosticsPanel
-                    self.errorText
-                }
-                .padding(.vertical)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(.horizontal, 12)
     }
 
     /// Right-hand results pane for the expanded portrait layout.
@@ -581,30 +584,20 @@ struct ContentView: View {
         UIApplication.shared.endBackgroundTask(identifier)
     }
 
-    // MARK: - Duo function bar (pinned under the status bar)
+    // MARK: - Expanded-portrait title bar
 
-    /// Fixed bar directly below the status bar (signal / battery) — the Duo function
-    /// bar. The Camera / Photos / Video mode switch MUST live here rather than inside
-    /// the scrolling content: on an expanded device the preview and the result list are
-    /// two independent panes, so neither of them can own the shared switcher.
+    /// Expanded portrait keeps a slim title bar with the region (DE/US) dropdown only.
+    /// The Camera / Photos / Video switcher and Start/Pause/Stop are system ToolbarItems,
+    /// so they are NOT drawn here (the system lays them out in the top bar in portrait
+    /// and in the vertical bar in landscape / on the outer display).
     private var duoTopBar: some View {
-        VStack(spacing: 8) {
-            HStack {
-                self.regionMenu()
-                Spacer(minLength: 0)
-                // Settings gear intentionally hidden. The sheet itself is kept
-                // (and its bindings stay valid) so it can be re-exposed later
-                // without touching the SDK tunables it drives.
-            }
-            // The three recognition modes (live / photo / video) are the bar itself.
-            SourceSegment(selection: $source)
-                .frame(maxWidth: .infinity)
+        HStack {
+            self.regionMenu()
+            Spacer(minLength: 0)
         }
         .padding(.horizontal)
         .padding(.top, 4)
         .padding(.bottom, 8)
-        // Opaque so scrolling content never shows through the bar, and a hairline
-        // separates the function bar from the two Duo panes below it.
         .background(Color(.systemBackground))
         .overlay(alignment: .bottom) { Divider().opacity(0.35) }
     }
@@ -641,8 +634,7 @@ struct ContentView: View {
     /// `cameraHeight` lets the expanded Duo pane grow the preview to fill the taller
     /// left screen; the folded single-column layout keeps the original 470pt.
     @ViewBuilder
-    private func mediaPreview(cameraHeight: CGFloat = 470,
-                              showsControls: Bool = true) -> some View {
+    private func mediaPreview(cameraHeight: CGFloat = 470) -> some View {
         VStack(spacing: 0) {
             // The camera view stays mounted across media-source switches so its
             // AVCaptureVideoPreviewLayer (and the configured session) are never torn down
@@ -660,12 +652,8 @@ struct ContentView: View {
                 .allowsHitTesting(source == .camera)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
-            // Transport + history controls sit *below* the preview on the app background,
-            // so the video area has no black bar (see `CameraControls`). In the folded
-            // Duo layout they move into the right control rail instead.
-            if source == .camera && showsControls {
-                CameraControls(controller: cameraController)
-            }
+            // Recognition controls (Start/Pause/Stop) and the mode switcher are system
+            // ToolbarItems now — never drawn under the preview, so no duplicate controls.
             if source == .image { imagePreview }
             if source == .video { videoPreview }
         }
