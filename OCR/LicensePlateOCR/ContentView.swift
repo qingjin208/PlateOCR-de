@@ -213,7 +213,12 @@ struct ContentView: View {
     private func mediaPane(_ layout: DuoLayout, size: CGSize) -> some View {
         VStack(spacing: 0) {
             if layout == .expandedLandscape { self.landscapeHeader }
-            if layout == .foldedRail { self.regionMenu.padding(.horizontal).padding(.top, 4) }
+            if layout == .foldedRail {
+                self.regionMenu(titleFont: .title3.bold())
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+            }
             self.mediaPreview(cameraHeight: self.cameraHeight(for: layout, size: size),
                               showsControls: layout != .foldedRail)
             if layout == .foldedRail {
@@ -231,8 +236,6 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(.secondarySystemBackground).opacity(0.35))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
         .padding(layout == .foldedRail ? 0 : 12)
     }
 
@@ -268,14 +271,18 @@ struct ContentView: View {
     /// three recognition buttons (Start / Pause / End) underneath it. Kept as a
     /// separate view so `rootLayout` stays small for the SwiftUI type checker.
     private var controlRail: some View {
+        // The folded Duo status area (clock / Wi-Fi / battery) occupies the top of
+        // the right screen, so the controls start below it and stretch towards the
+        // bottom instead of hugging the top edge.
         VStack(spacing: 10) {
             RailSourceSegment(selection: $source)
             Divider().opacity(0.35)
+            Spacer(minLength: 24)
             CameraRailControls(controller: cameraController, source: source)
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 6)
-        .padding(.top, 4)
+        .padding(.top, 120)
+        .padding(.bottom, 40)
         .frame(width: 78)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(.systemBackground))
@@ -530,7 +537,7 @@ struct ContentView: View {
     private var duoTopBar: some View {
         VStack(spacing: 8) {
             HStack {
-                self.regionMenu
+                self.regionMenu()
                 Spacer(minLength: 0)
                 // Settings gear intentionally hidden. The sheet itself is kept
                 // (and its bindings stay valid) so it can be re-exposed later
@@ -550,7 +557,7 @@ struct ContentView: View {
     }
 
     /// Region (DE/US) dropdown, shared by all three layouts.
-    private var regionMenu: some View {
+    private func regionMenu(titleFont: Font = .headline.bold()) -> some View {
         Menu {
             ForEach(PlateRegion.allCases) { region in
                 Button {
@@ -565,7 +572,9 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 5) {
                 Text("Plate Recognition · \(plateRegion.shortTitle)")
-                    .font(.headline.bold())
+                    .font(titleFont)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Image(systemName: "chevron.down")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
@@ -578,7 +587,7 @@ struct ContentView: View {
     /// are pinned at the top of the LEFT pane, above the recognition picture.
     private var landscapeHeader: some View {
         VStack(spacing: 8) {
-            HStack { self.regionMenu; Spacer(minLength: 0) }
+            HStack { self.regionMenu(); Spacer(minLength: 0) }
             SourceSegment(selection: $source)
                 .frame(maxWidth: .infinity)
         }
