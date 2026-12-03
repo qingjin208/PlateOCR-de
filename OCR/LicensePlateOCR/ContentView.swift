@@ -2,10 +2,12 @@
  License Plate OCR SDK — Demo App
 
  Abstract:
- Redesigned UI (see Mockups/plate-ocr-demo-redesign.html): a clean header with a
- region (DE/US) dropdown, a sliding source segmented control (Camera / Photos / Video),
- an inline Fast / Accurate mode toggle, a dark rounded preview with the SDK's aligned
- detection overlay, and German-plate result cards. Advanced controls (input channel,
+ Redesigned UI (see Mockups/plate-ocr-demo-redesign.html): a fixed top "Duo function
+ bar" pinned directly under the status bar holding the region (DE/US) dropdown and the
+ source segmented control (Camera / Photos / Video), a dark rounded preview with the
+ SDK's aligned detection overlay, and plate result cards. On a Duo / foldable expanded
+ window the preview moves to the left screen and the recognition list to the right;
+ a normal phone keeps one scrolling column. Advanced controls (input channel,
  enhancement, detector thresholds) live in a bottom sheet that is no longer exposed
  by a header button.
 
@@ -147,11 +149,39 @@ struct ContentView: View {
             .task { await initialSetup() }
     }
 
-    /// Decoration only: scroll content + settings sheet + its animation.
+    /// Top-level chrome. A Duo / foldable expanded session (or any wide window such as
+    /// iPad split view) gets a fixed dual-screen layout: preview on the left screen,
+    /// recognition list on the right. A normal phone keeps the single scrolling column.
+    ///
+    /// iOS has no Surface-Duo-style `FoldingFeature` / hinge API, so window geometry is
+    /// the portable signal. The two panes are equal-width columns in the SAME window
+    /// with a small hinge gap between them; both re-evaluate automatically whenever the
+    /// device is folded / unfolded (the geometry reader re-proposes its size).
     private var decoratedContent: some View {
-        scrollContent
+        GeometryReader { geo in
+            let expanded = Self.isDuoExpanded(geo.size)
+            VStack(spacing: 0) {
+                duoTopBar
+                if expanded {
+                    duoExpandedContent(height: geo.size.height)
+                } else {
+                    scrollContent
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .overlay { settingsOverlay }
-            .animation(.easeInOut(duration: 0.3), value: showSettings)
+        }
+        .animation(.easeInOut(duration: 0.3), value: showSettings)
+    }
+
+    /// Window-size test for the expanded / dual-screen layout. `680` is about the
+    /// narrowest usable two-pane width. The height + aspect guards matter: a landscape
+    /// phone is wide but short (e.g. 932x430) and must stay single-column, whereas a
+    /// Duo unfolded (or an iPad) is both wide and tall.
+    private static func isDuoExpanded(_ size: CGSize) -> Bool {
+        let w = size.width, h = size.height
+        guard w >= 680, h >= 600, h > 0 else { return false }
+        return w / h <= 1.8
     }
 
     /// Tunable→SDK sync reactions (every slider/toggle that writes straight into the
@@ -177,11 +207,12 @@ struct ContentView: View {
             .onChange(of: scenePhase) { _, phase in handleScenePhaseChange(phase) }
     }
 
+    /// Folded / normal phone: one scrolling column. The mode switcher is NOT here any
+    /// more — it lives in the fixed `duoTopBar` directly below the status bar.
     private var scrollContent: some View {
         ScrollView {
             VStack(spacing: 16) {
-                header
-                mediaPreview
+                mediaPreview()
                 resultsSection
                 diagnosticsPanel
                 errorText
@@ -390,10 +421,14 @@ struct ContentView: View {
         UIApplication.shared.endBackgroundTask(identifier)
     }
 
-    // MARK: - Header
+    // MARK: - Duo function bar (pinned under the status bar)
 
-    private var header: some View {
-        VStack(spacing: 10) {
+    /// Fixed bar directly below the status bar (signal / battery) — the Duo function
+    /// bar. The Camera / Photos / Video mode switch MUST live here rather than inside
+    /// the scrolling content: on an expanded device the preview and the result list are
+    /// two independent panes, so neither of them can own the shared switcher.
+    private var duoTopBar: some View {
+        VStack(spacing: 8) {
             HStack {
                 Menu {
                     ForEach(PlateRegion.allCases) { region in
@@ -421,17 +456,64 @@ struct ContentView: View {
                 // (and its bindings stay valid) so it can be re-exposed later
                 // without touching the SDK tunables it drives.
             }
+            // The three recognition modes (live / photo / video) are the bar itself.
             SourceSegment(selection: $source)
                 .frame(maxWidth: .infinity)
         }
         .padding(.horizontal)
-        .padding(.top, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        // Opaque so scrolling content never shows through the bar, and a hairline
+        // separates the function bar from the two Duo panes below it.
+        .background(Color(.systemBackground))
+        .overlay(alignment: .bottom) { Divider().opacity(0.35) }
+    }
+
+    /// Expanded dual-screen layout: LEFT screen = the recognition picture, RIGHT screen
+    /// = the recognition list. Each pane is its own container so a long result list can
+    /// scroll without pushing the preview off screen (and vice versa). The camera view
+    /// stays mounted in `mediaPreview`, so folding/unfolding never tears down the
+    /// AVCaptureVideoPreviewLayer (that rebuild was the old black-flash bug).
+    @ViewBuilder
+    private func duoExpandedContent(height: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            // LEFT SCREEN — live camera / photo / video picture.
+            VStack(spacing: 0) {
+                mediaPreview(cameraHeight: max(CGFloat(470), height * 0.58))
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(.secondarySystemBackground).opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .padding(.leading, 12)
+
+            // Visible hinge / bezel gap between the two Duo screens.
+            Color.clear.frame(width: 12)
+
+            // RIGHT SCREEN — recognition results and rolling history.
+            ScrollView {
+                VStack(spacing: 16) {
+                    resultsSection
+                    diagnosticsPanel
+                    errorText
+                }
+                .padding(.vertical)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(.secondarySystemBackground).opacity(0.35))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .padding(.trailing, 12)
+        }
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: - Media preview
 
+    /// `cameraHeight` lets the expanded Duo pane grow the preview to fill the taller
+    /// left screen; the folded single-column layout keeps the original 470pt.
     @ViewBuilder
-    private var mediaPreview: some View {
+    private func mediaPreview(cameraHeight: CGFloat = 470) -> some View {
         VStack(spacing: 0) {
             // The camera view stays mounted across media-source switches so its
             // AVCaptureVideoPreviewLayer (and the configured session) are never torn down
@@ -441,7 +523,7 @@ struct ContentView: View {
             // driven by the `source` / `scenePhase` observers below, not by this view's
             // mount/unmount.
             CameraView(controller: cameraController)
-                .frame(height: source == .camera ? 470 : 0)
+                .frame(height: source == .camera ? cameraHeight : 0)
                 .opacity(source == .camera ? 1 : 0)
                 .allowsHitTesting(source == .camera)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
