@@ -200,6 +200,8 @@ struct ContentView: View {
                 self.mediaPane(layout, size: size)
                 if layout == .foldedRail {
                     self.controlRail
+                } else if layout == .expandedLandscape {
+                    self.expandedRail
                 } else {
                     self.resultsPane
                 }
@@ -212,15 +214,16 @@ struct ContentView: View {
     @ViewBuilder
     private func mediaPane(_ layout: DuoLayout, size: CGSize) -> some View {
         VStack(spacing: 0) {
-            if layout == .expandedLandscape { self.landscapeHeader }
-            if layout == .foldedRail {
+            // Expanded landscape keeps ONLY the title + recognition picture on the left
+            // screen — the source switcher and Start/Pause/Stop move to the right rail.
+            if layout == .foldedRail || layout == .expandedLandscape {
                 self.regionMenu(titleFont: .title3.bold())
                     .padding(.horizontal)
                     .padding(.top, 8)
                     .padding(.bottom, 4)
             }
             self.mediaPreview(cameraHeight: self.cameraHeight(for: layout, size: size),
-                              showsControls: layout != .foldedRail)
+                              showsControls: layout == .expandedPortrait)
             if layout == .foldedRail {
                 ScrollView {
                     VStack(spacing: 16) {
@@ -248,11 +251,42 @@ struct ContentView: View {
         // keep the preview inside the window instead of the portrait 470pt floor.
         case .foldedRail: return size.width > size.height ? max(200, size.height - 96) : 470
         case .expandedPortrait: return max(470, size.height * 0.58)
-        case .expandedLandscape: return max(220, size.height - 178)
+        // Expanded landscape left pane holds only the title + picture now; the
+        // switcher and transport row no longer consume vertical space there.
+        case .expandedLandscape: return max(220, size.height - 100)
         }
     }
 
-    /// Right-hand results pane for both expanded layouts.
+    /// Expanded landscape right screen: the same vertical source switcher and
+    /// Start/Pause/Stop cluster as the folded rail, pinned under the status area
+    /// (where the clock / Wi-Fi live), with the recognition list filling the rest.
+    private var expandedRail: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 10) {
+                RailSourceSegment(selection: $source)
+                Divider().opacity(0.35)
+                CameraRailControls(controller: cameraController, source: source)
+            }
+            .frame(width: 78)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 56)
+            .padding(.bottom, 12)
+
+            ScrollView {
+                VStack(spacing: 16) {
+                    self.resultsSection
+                    self.diagnosticsPanel
+                    self.errorText
+                }
+                .padding(.vertical)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.horizontal, 12)
+    }
+
+    /// Right-hand results pane for the expanded portrait layout.
     private var resultsPane: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -583,20 +617,6 @@ struct ContentView: View {
             }
             .contentShape(Rectangle())
         }
-    }
-
-    /// Expanded landscape has no full-width bar: the title and the source switcher
-    /// are pinned at the top of the LEFT pane, above the recognition picture.
-    private var landscapeHeader: some View {
-        VStack(spacing: 8) {
-            HStack { self.regionMenu(); Spacer(minLength: 0) }
-            SourceSegment(selection: $source)
-                .frame(maxWidth: .infinity)
-        }
-        .padding(.horizontal)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
-        .background(Color(.systemBackground))
     }
 
     // MARK: - Media preview
