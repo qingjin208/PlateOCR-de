@@ -244,7 +244,9 @@ struct ContentView: View {
     /// overflowed the screen when unfolded landscape.
     private func cameraHeight(for layout: DuoLayout, size: CGSize) -> CGFloat {
         switch layout {
-        case .foldedRail: return 470
+        // Folded landscape (outer display rotated) leaves far less vertical room;
+        // keep the preview inside the window instead of the portrait 470pt floor.
+        case .foldedRail: return size.width > size.height ? max(200, size.height - 96) : 470
         case .expandedPortrait: return max(470, size.height * 0.58)
         case .expandedLandscape: return max(220, size.height - 178)
         }
