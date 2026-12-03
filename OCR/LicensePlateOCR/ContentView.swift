@@ -276,7 +276,8 @@ struct ContentView: View {
         }
         .padding(.horizontal, 6)
         .padding(.top, 4)
-        .frame(width: 78, maxHeight: .infinity, alignment: .top)
+        .frame(width: 78)
+        .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(.systemBackground))
         .overlay(alignment: .leading) { Divider().opacity(0.35) }
     }
