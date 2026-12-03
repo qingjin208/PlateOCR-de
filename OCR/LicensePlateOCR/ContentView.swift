@@ -313,12 +313,13 @@ struct ContentView: View {
         VStack(spacing: 10) {
             RailSourceSegment(selection: $source)
             Divider().opacity(0.35)
-            Spacer(minLength: 24)
+            // No Spacer here: the switcher and the Start/Pause/Stop cluster must
+            // stay one compact group below the status area (the old Spacer pushed
+            // the buttons to the middle of the screen and left a dead gap).
             CameraRailControls(controller: cameraController, source: source)
         }
         .padding(.horizontal, 6)
         .padding(.top, 120)
-        .padding(.bottom, 40)
         .frame(width: 78)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Color(.systemBackground))
