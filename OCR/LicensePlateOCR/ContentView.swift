@@ -163,32 +163,39 @@ struct ContentView: View {
 
     /// Standard toolbar content. Every item carries an icon so the system moves it to the
     /// vertical axis on iPhone Duo; the title is used in the overflow menu and in the
-    /// horizontal bar. Mode switcher first, then Start / Pause / Stop, then Clear History.
+    /// horizontal bar.
+    ///
+    /// The mode switcher uses `.topBarLeading` and the recognition controls use
+    /// `.topBarTrailing`. On the Duo vertical bar the system keeps each placement's
+    /// original group and inserts a vertical separator between the top and bottom
+    /// groups (Apple, "Raise the Bar with iPhone Duo"), so the single capsule reads
+    /// as two distinct segments without any hand-drawn background.
     @ToolbarContentBuilder
     private var duoToolbar: some ToolbarContent {
-        // Camera / Photos / Video — symbol-only in the vertical bar (fill = selected).
-        ToolbarItem(placement: .topBarTrailing) {
+        // Camera / Photos / Video — mode switcher, TOP group (fill = selected).
+        ToolbarItem(placement: .topBarLeading) {
             Button { self.source = .camera } label: {
                 Label("Camera", systemImage: self.source == .camera ? "camera.fill" : "camera")
             }
         }
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .topBarLeading) {
             Button { self.source = .image } label: {
                 Label("Photos", systemImage: self.source == .image ? "photo.fill" : "photo")
             }
         }
-        ToolbarItem(placement: .topBarTrailing) {
+        ToolbarItem(placement: .topBarLeading) {
             Button { self.source = .video } label: {
                 Label("Video", systemImage: self.source == .video ? "video.fill" : "video")
             }
         }
-        // Start / Pause (Resume) / Stop — same enable rules as the old custom controls.
+        // Start / Pause (Resume) / Stop — recognition controls, BOTTOM group.
+        // `play.fill` for Start keeps it visually distinct from the Camera mode icon.
         ToolbarItem(placement: .topBarTrailing) {
             Button {
                 self.cameraController.liveEnabled = true
                 self.cameraController.paused = false
             } label: {
-                Label("Start", systemImage: "camera.fill")
+                Label("Start", systemImage: "play.fill")
             }
             .disabled(self.source != .camera || self.cameraController.liveEnabled)
         }
@@ -283,6 +290,9 @@ struct ContentView: View {
             VStack(spacing: 16) {
                 self.regionMenu(titleFont: .title3.bold())
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // Title was flush with the screen edge: mediaPreview adds its own
+                    // horizontal padding, but the title sits directly in this VStack.
+                    .padding(.horizontal)
 
                 self.mediaPreview(cameraHeight: self.cameraHeight(for: .foldedRail, size: size))
 
