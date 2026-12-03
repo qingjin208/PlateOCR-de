@@ -56,6 +56,18 @@ struct USPlateReading: Sendable {
     /// The real plate crop (in the SDK's pixel space), used for the history
     /// thumbnail instead of a synthetic German-plate placeholder.
     let plateImage: CGImage?
+
+    /// Declared explicitly so SDK callback mappings always bind to this exact
+    /// signature instead of relying on the synthesized memberwise initializer.
+    init(text: String,
+         confidence: Float,
+         boundingBox: CGRect,
+         plateImage: CGImage?) {
+        self.text = text
+        self.confidence = confidence
+        self.boundingBox = boundingBox
+        self.plateImage = plateImage
+    }
 }
 
 /// Minimal contract the app needs from the US SDK. Kept separate from the SDK type so
@@ -135,8 +147,8 @@ final class USPlateSDKBridge: USPlateSDKBridging, @unchecked Sendable {
                     let ciImage = CIImage(cvPixelBuffer: buffer)
                     let bufferSize = CGSize(width: CVPixelBufferGetWidth(buffer),
                                             height: CVPixelBufferGetHeight(buffer))
-                    let readings: [USPlateReading] = (results ?? []).map {
-                        let box = $0.boundingBox
+                    let readings: [USPlateReading] = (results ?? []).map { result -> USPlateReading in
+                        let box = result.boundingBox
                         var plateCG: CGImage?
                         if box.width > 4, box.height > 4,
                            box.minX >= 0, box.minY >= 0,
@@ -148,8 +160,8 @@ final class USPlateSDKBridge: USPlateSDKBridging, @unchecked Sendable {
                             let cropped = ciImage.cropped(to: ciRect)
                             plateCG = self.context.createCGImage(cropped, from: ciRect)
                         }
-                        return USPlateReading(text: $0.text,
-                                              confidence: $0.confidence,
+                        return USPlateReading(text: result.text,
+                                              confidence: result.confidence,
                                               boundingBox: box,
                                               plateImage: plateCG)
                     }
