@@ -2,14 +2,16 @@
  License Plate OCR SDK — Demo App
 
  Abstract:
- Redesigned UI (see Mockups/plate-ocr-demo-redesign.html): a fixed top "Duo function
- bar" pinned directly under the status bar holding the region (DE/US) dropdown and the
- source segmented control (Camera / Photos / Video), a dark rounded preview with the
- SDK's aligned detection overlay, and plate result cards. On a Duo / foldable expanded
- window the preview moves to the left screen and the recognition list to the right;
- a normal phone keeps one scrolling column. Advanced controls (input channel,
- enhancement, detector thresholds) live in a bottom sheet that is no longer exposed
- by a header button.
+ Redesigned UI (see Mockups/plate-ocr-demo-redesign.html) with three Duo-aware layouts:
+   • folded (compact / outer display): a right-side vertical control rail sits directly
+     below the status bar, holding the Camera / Photos / Video switcher and the three
+     recognition buttons (Start / Pause / End). Preview + results fill the remaining width.
+   • expanded landscape: the title and recognition picture are on the left screen, the
+     result list on the right screen; no full-width top bar.
+   • expanded portrait: unchanged from the previous build — top function bar plus two
+     panes (picture left, results right).
+ Advanced controls (input channel, enhancement, detector thresholds) live in a bottom
+ sheet that is no longer exposed by a header button.
 
  IMPORTANT — detection/overlay alignment:
  The image overlay (`PlateQuadOverlay`) still maps normalized detection boxes onto the
@@ -153,35 +155,130 @@ struct ContentView: View {
             .task { await initialSetup() }
     }
 
-    /// Top-level chrome. A Duo / foldable expanded session (or any wide window such as
-    /// iPad split view) gets a fixed dual-screen layout: preview on the left screen,
-    /// recognition list on the right. A normal phone keeps the single scrolling column.
-    ///
-    /// The two panes are equal-width columns in the SAME window with a small hinge gap,
-    /// and re-evaluate automatically when the device folds / unfolds. Primary signal is
-    /// the horizontal size class (Apple's iPhone Duo guidance); window geometry is only
-    /// a fallback. Explicit `self.` inside the escaping GeometryReader builder keeps the
-    /// capture semantics unambiguous under Swift 6 / Xcode 27.
+    /// Top-level chrome with three layouts (see `DuoLayout`): folded gets a right-side
+    /// control rail, expanded landscape puts title+picture left / results right, and
+    /// expanded portrait keeps the previous top-bar + two-pane layout. All panes live
+    /// in the SAME window and re-evaluate when the device folds / rotates. Primary
+    /// signal is the horizontal size class (Apple's iPhone Duo guidance); window
+    /// geometry is only a fallback. Explicit `self.` inside the escaping GeometryReader
+    /// builder keeps the capture semantics unambiguous under Swift 6 / Xcode 27.
     private var decoratedContent: some View {
         // Read the trait outside the escaping GeometryReader builder so the closure
         // captures a plain Bool, and keep one explicit opaque-return path (a
         // multi-statement `some View` body needs an explicit `return`).
         let wideTraits = horizontalSizeClass == .regular
         let content = GeometryReader { geo in
-            let expanded = wideTraits || Self.isDuoExpanded(geo.size)
-            VStack(spacing: 0) {
-                self.duoTopBar
-                if expanded {
-                    self.duoExpandedContent(height: geo.size.height)
-                } else {
-                    self.scrollContent
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .overlay { self.settingsOverlay }
+            let layout = Self.resolveLayout(size: geo.size, wide: wideTraits)
+            self.rootLayout(layout, size: geo.size)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .overlay { self.settingsOverlay }
         }
         return content
             .animation(.easeInOut(duration: 0.3), value: showSettings)
+    }
+
+    /// The three Duo-aware layouts. Folded = compact/outer display with a right-side
+    /// control rail; expanded landscape = title + picture left, results right;
+    /// expanded portrait = the previous two-pane layout with the full-width top bar.
+    private enum DuoLayout: Equatable {
+        case foldedRail, expandedLandscape, expandedPortrait
+    }
+
+    private static func resolveLayout(size: CGSize, wide: Bool) -> DuoLayout {
+        guard wide || isDuoExpanded(size) else { return .foldedRail }
+        return size.width >= size.height ? .expandedLandscape : .expandedPortrait
+    }
+
+    /// One HStack for every layout, with the media pane always as its first child so
+    /// `CameraView` keeps its position in the view tree when the device folds/rotates
+    /// (rebuilding AVCaptureVideoPreviewLayer was the old black-flash bug).
+    @ViewBuilder
+    private func rootLayout(_ layout: DuoLayout, size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            if layout == .expandedPortrait { self.duoTopBar }
+            HStack(spacing: 0) {
+                self.mediaPane(layout, size: size)
+                if layout == .foldedRail {
+                    self.controlRail
+                } else {
+                    self.resultsPane
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+    }
+
+    /// Left-hand pane. The camera view is mounted here in all three layouts.
+    @ViewBuilder
+    private func mediaPane(_ layout: DuoLayout, size: CGSize) -> some View {
+        VStack(spacing: 0) {
+            if layout == .expandedLandscape { self.landscapeHeader }
+            if layout == .foldedRail { self.regionMenu.padding(.horizontal).padding(.top, 4) }
+            self.mediaPreview(cameraHeight: self.cameraHeight(for: layout, size: size),
+                              showsControls: layout != .foldedRail)
+            if layout == .foldedRail {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        self.resultsSection
+                        self.diagnosticsPanel
+                        self.errorText
+                    }
+                    .padding(.vertical)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(.secondarySystemBackground).opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(layout == .foldedRail ? 0 : 12)
+    }
+
+    /// Landscape windows are short: derive the preview height from the available
+    /// height (minus header + transport row) instead of the old 470pt floor, which
+    /// overflowed the screen when unfolded landscape.
+    private func cameraHeight(for layout: DuoLayout, size: CGSize) -> CGFloat {
+        switch layout {
+        case .foldedRail: return 470
+        case .expandedPortrait: return max(470, size.height * 0.58)
+        case .expandedLandscape: return max(220, size.height - 178)
+        }
+    }
+
+    /// Right-hand results pane for both expanded layouts.
+    private var resultsPane: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                self.resultsSection
+                self.diagnosticsPanel
+                self.errorText
+            }
+            .padding(.vertical)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(.secondarySystemBackground).opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(12)
+    }
+
+    /// Folded Duo: a narrow vertical rail pinned to the trailing edge, immediately
+    /// below the status bar (signal / Wi-Fi / battery). Source switcher on top, all
+    /// three recognition buttons (Start / Pause / End) underneath it. Kept as a
+    /// separate view so `rootLayout` stays small for the SwiftUI type checker.
+    private var controlRail: some View {
+        VStack(spacing: 10) {
+            RailSourceSegment(selection: $source)
+            Divider().opacity(0.35)
+            CameraRailControls(controller: cameraController, source: source)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
+        .frame(width: 78, maxHeight: .infinity, alignment: .top)
+        .background(Color(.systemBackground))
+        .overlay(alignment: .leading) { Divider().opacity(0.35) }
     }
 
     /// Geometry fallback for the expanded layout. Apple's published inner-display
@@ -191,7 +288,9 @@ struct ContentView: View {
     /// Size classes are the primary signal; this covers apps built against an older
     /// SDK that get letterboxed on the inner display, plus resizable windows whose
     /// trait collection lags the resize. The height + aspect guards keep a landscape
-    /// phone (wide but short, e.g. 932x430) on the single-column layout.
+    /// phone (wide but short, e.g. 932x430) out of this fallback — but note the
+    /// horizontal-size-class signal still expands a regular-width landscape window
+    /// (see `resolveLayout`), which is the desired Duo unfolded-landscape behaviour.
     private static func isDuoExpanded(_ size: CGSize) -> Bool {
         let w = size.width, h = size.height
         guard w >= 640, h >= 600, h > 0 else { return false }
@@ -219,20 +318,6 @@ struct ContentView: View {
             .onChange(of: videoURL) { _, newURL in handleVideoURLChange(newURL) }
             .onChange(of: source) { _, newSource in handleSourceChange(newSource) }
             .onChange(of: scenePhase) { _, phase in handleScenePhaseChange(phase) }
-    }
-
-    /// Folded / normal phone: one scrolling column. The mode switcher is NOT here any
-    /// more — it lives in the fixed `duoTopBar` directly below the status bar.
-    private var scrollContent: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                mediaPreview()
-                resultsSection
-                diagnosticsPanel
-                errorText
-            }
-            .padding(.vertical)
-        }
     }
 
     /// Raw pipeline output: the exact 640x640 tensor handed to the model, plus every
@@ -444,27 +529,7 @@ struct ContentView: View {
     private var duoTopBar: some View {
         VStack(spacing: 8) {
             HStack {
-                Menu {
-                    ForEach(PlateRegion.allCases) { region in
-                        Button {
-                            withAnimation { plateRegion = region }
-                        } label: {
-                            // Plain text only: no leading icon and a compact type
-                            // size, so the dropdown stays a lightweight switcher.
-                            Text(region.menuTitle)
-                                .font(.subheadline)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Plate Recognition · \(plateRegion.shortTitle)")
-                            .font(.headline.bold())
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
+                self.regionMenu
                 Spacer(minLength: 0)
                 // Settings gear intentionally hidden. The sheet itself is kept
                 // (and its bindings stay valid) so it can be re-exposed later
@@ -483,43 +548,43 @@ struct ContentView: View {
         .overlay(alignment: .bottom) { Divider().opacity(0.35) }
     }
 
-    /// Expanded dual-screen layout: LEFT screen = the recognition picture, RIGHT screen
-    /// = the recognition list. Each pane is its own container so a long result list can
-    /// scroll without pushing the preview off screen (and vice versa). The camera view
-    /// stays mounted in `mediaPreview`, so folding/unfolding never tears down the
-    /// AVCaptureVideoPreviewLayer (that rebuild was the old black-flash bug).
-    @ViewBuilder
-    private func duoExpandedContent(height: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            // LEFT SCREEN — live camera / photo / video picture.
-            VStack(spacing: 0) {
-                mediaPreview(cameraHeight: max(CGFloat(470), height * 0.58))
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Color(.secondarySystemBackground).opacity(0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .padding(.leading, 12)
-
-            // Visible hinge / bezel gap between the two Duo screens.
-            Color.clear.frame(width: 12)
-
-            // RIGHT SCREEN — recognition results and rolling history.
-            ScrollView {
-                VStack(spacing: 16) {
-                    resultsSection
-                    diagnosticsPanel
-                    errorText
+    /// Region (DE/US) dropdown, shared by all three layouts.
+    private var regionMenu: some View {
+        Menu {
+            ForEach(PlateRegion.allCases) { region in
+                Button {
+                    withAnimation { plateRegion = region }
+                } label: {
+                    // Plain text only: no leading icon and a compact type
+                    // size, so the dropdown stays a lightweight switcher.
+                    Text(region.menuTitle)
+                        .font(.subheadline)
                 }
-                .padding(.vertical)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Color(.secondarySystemBackground).opacity(0.35))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .padding(.trailing, 12)
+        } label: {
+            HStack(spacing: 5) {
+                Text("Plate Recognition · \(plateRegion.shortTitle)")
+                    .font(.headline.bold())
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    /// Expanded landscape has no full-width bar: the title and the source switcher
+    /// are pinned at the top of the LEFT pane, above the recognition picture.
+    private var landscapeHeader: some View {
+        VStack(spacing: 8) {
+            HStack { self.regionMenu; Spacer(minLength: 0) }
+            SourceSegment(selection: $source)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        .background(Color(.systemBackground))
     }
 
     // MARK: - Media preview
@@ -527,7 +592,8 @@ struct ContentView: View {
     /// `cameraHeight` lets the expanded Duo pane grow the preview to fill the taller
     /// left screen; the folded single-column layout keeps the original 470pt.
     @ViewBuilder
-    private func mediaPreview(cameraHeight: CGFloat = 470) -> some View {
+    private func mediaPreview(cameraHeight: CGFloat = 470,
+                              showsControls: Bool = true) -> some View {
         VStack(spacing: 0) {
             // The camera view stays mounted across media-source switches so its
             // AVCaptureVideoPreviewLayer (and the configured session) are never torn down
@@ -537,14 +603,18 @@ struct ContentView: View {
             // driven by the `source` / `scenePhase` observers below, not by this view's
             // mount/unmount.
             CameraView(controller: cameraController)
+                // Stable identity across Duo layout switches: changing the surrounding
+                // HStack/VStack must not rebuild AVCaptureVideoPreviewLayer (black flash).
+                .id("live-camera-preview")
                 .frame(height: source == .camera ? cameraHeight : 0)
                 .opacity(source == .camera ? 1 : 0)
                 .allowsHitTesting(source == .camera)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
             // Transport + history controls sit *below* the preview on the app background,
-            // so the video area has no black bar (see `CameraControls`).
-            if source == .camera {
+            // so the video area has no black bar (see `CameraControls`). In the folded
+            // Duo layout they move into the right control rail instead.
+            if source == .camera && showsControls {
                 CameraControls(controller: cameraController)
             }
             if source == .image { imagePreview }
@@ -980,6 +1050,45 @@ struct ContentView: View {
 }
 
 // MARK: - Source segmented control (拍照 / 相册 / 视频)
+
+/// Vertical variant for the folded Duo control rail. Three stacked icon+label buttons;
+/// the selected one uses the accent colour. Kept separate from `SourceSegment` so the
+/// horizontal bar used by the expanded layouts is untouched.
+private struct RailSourceSegment: View {
+    @Binding var selection: MediaSource
+
+    private let order: [MediaSource] = [.camera, .image, .video]
+    private let labels: [MediaSource: String] = [
+        .camera: "Camera", .image: "Photos", .video: "Video"
+    ]
+    private let icons: [MediaSource: String] = [
+        .camera: "camera", .image: "photo.on.rectangle", .video: "video.fill"
+    ]
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ForEach(order, id: \.self) { src in
+                Button { selection = src } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: icons[src] ?? "")
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(labels[src] ?? "")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(selection == src ? appAccent : Color.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(selection == src
+                                ? Color(.tertiarySystemBackground)
+                                : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
 
 private struct SourceSegment: View {
     @Binding var selection: MediaSource

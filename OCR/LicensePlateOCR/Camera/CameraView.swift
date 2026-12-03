@@ -251,3 +251,66 @@ struct CameraControls: View {
         }
     }
 }
+
+/// Folded Duo control rail: Start / Pause / End are ALWAYS displayed (disabled when
+/// inapplicable), unlike `CameraControls` which conditionally replaces them. Sits
+/// below the vertical source switcher in the right-hand rail.
+struct CameraRailControls: View {
+    let controller: CameraController
+    let source: MediaSource
+
+    var body: some View {
+        VStack(spacing: 8) {
+            railButton(title: "Start",
+                       icon: "camera.fill",
+                       enabled: source == .camera && !controller.liveEnabled) {
+                controller.liveEnabled = true
+                controller.paused = false
+            }
+            railButton(title: controller.paused ? "Resume" : "Pause",
+                       icon: controller.paused ? "play.fill" : "pause.fill",
+                       enabled: source == .camera && controller.liveEnabled) {
+                controller.paused.toggle()
+            }
+            railButton(title: "Stop",
+                       icon: "stop.fill",
+                       enabled: source == .camera && controller.liveEnabled) {
+                controller.liveEnabled = false
+            }
+            if !controller.recognitionHistory.isEmpty {
+                Button { controller.clearRecognitionHistory() } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(height: 34)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func railButton(title: String, icon: String,
+                            enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .bold))
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(enabled ? Color.white : Color.secondary.opacity(0.55))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(enabled
+                        ? AnyShapeStyle(appAccent)
+                        : AnyShapeStyle(Color(.tertiarySystemBackground)),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+}
