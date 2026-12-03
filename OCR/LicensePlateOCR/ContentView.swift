@@ -319,9 +319,13 @@ struct ContentView: View {
             CameraRailControls(controller: cameraController, source: source)
         }
         .padding(.horizontal, 6)
-        .padding(.top, 120)
+        // Center the group vertically in the right screen instead of hard-coding a
+        // top inset: the folded Duo status area (dynamic island + clock + Wi-Fi) is
+        // taller than 120pt on real devices, so a fixed padding pushed Camera right
+        // onto the Wi-Fi icon. Centering leaves a natural gap below the status bar
+        // on any device size.
         .frame(width: 78)
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxHeight: .infinity, alignment: .center)
         .background(Color(.systemBackground))
         .overlay(alignment: .leading) { Divider().opacity(0.35) }
     }
