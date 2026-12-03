@@ -137,6 +137,10 @@ struct ContentView: View {
     /// it is no longer tied to the `CameraView`'s mount/unmount (which caused the black
     /// flash when switching media sources).
     @Environment(\.scenePhase) private var scenePhase
+    /// Apple's recommended signal for iPhone Duo: the inner (unfolded) display is
+    /// regular/regular, the outer display is compact/regular. Size classes also cover
+    /// iPad and Split View, unlike a hard-coded device width or interface orientation.
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     // The body is split into small, explicitly typed pieces: the full modifier chain used
     // to blow past the compiler's type-check budget ("unable to type-check this expression
@@ -153,34 +157,44 @@ struct ContentView: View {
     /// iPad split view) gets a fixed dual-screen layout: preview on the left screen,
     /// recognition list on the right. A normal phone keeps the single scrolling column.
     ///
-    /// iOS has no Surface-Duo-style `FoldingFeature` / hinge API, so window geometry is
-    /// the portable signal. The two panes are equal-width columns in the SAME window
-    /// with a small hinge gap between them; both re-evaluate automatically whenever the
-    /// device is folded / unfolded (the geometry reader re-proposes its size).
+    /// The two panes are equal-width columns in the SAME window with a small hinge gap,
+    /// and re-evaluate automatically when the device folds / unfolds. Primary signal is
+    /// the horizontal size class (Apple's iPhone Duo guidance); window geometry is only
+    /// a fallback. Explicit `self.` inside the escaping GeometryReader builder keeps the
+    /// capture semantics unambiguous under Swift 6 / Xcode 27.
     private var decoratedContent: some View {
-        GeometryReader { geo in
-            let expanded = Self.isDuoExpanded(geo.size)
+        // Read the trait outside the escaping GeometryReader builder so the closure
+        // captures a plain Bool, and keep one explicit opaque-return path (a
+        // multi-statement `some View` body needs an explicit `return`).
+        let wideTraits = horizontalSizeClass == .regular
+        let content = GeometryReader { geo in
+            let expanded = wideTraits || Self.isDuoExpanded(geo.size)
             VStack(spacing: 0) {
-                duoTopBar
+                self.duoTopBar
                 if expanded {
-                    duoExpandedContent(height: geo.size.height)
+                    self.duoExpandedContent(height: geo.size.height)
                 } else {
-                    scrollContent
+                    self.scrollContent
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .overlay { settingsOverlay }
+            .overlay { self.settingsOverlay }
         }
-        .animation(.easeInOut(duration: 0.3), value: showSettings)
+        return content
+            .animation(.easeInOut(duration: 0.3), value: showSettings)
     }
 
-    /// Window-size test for the expanded / dual-screen layout. `680` is about the
-    /// narrowest usable two-pane width. The height + aspect guards matter: a landscape
-    /// phone is wide but short (e.g. 932x430) and must stay single-column, whereas a
-    /// Duo unfolded (or an iPad) is both wide and tall.
+    /// Geometry fallback for the expanded layout. Apple's published inner-display
+    /// spec is 1878x2670 px @430 ppi, i.e. roughly 630-670 pt wide depending on the
+    /// render scale — below the old 680 pt threshold, which silently left the
+    /// unfolded portrait layout in a single column. 640 catches it with margin.
+    /// Size classes are the primary signal; this covers apps built against an older
+    /// SDK that get letterboxed on the inner display, plus resizable windows whose
+    /// trait collection lags the resize. The height + aspect guards keep a landscape
+    /// phone (wide but short, e.g. 932x430) on the single-column layout.
     private static func isDuoExpanded(_ size: CGSize) -> Bool {
         let w = size.width, h = size.height
-        guard w >= 680, h >= 600, h > 0 else { return false }
+        guard w >= 640, h >= 600, h > 0 else { return false }
         return w / h <= 1.8
     }
 
