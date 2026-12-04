@@ -163,6 +163,11 @@ struct ContentView: View {
     /// Unlike `#if targetEnvironment(simulator)` this is correct on Duo HARDWARE too.
     @State private var isDuoDevice = false
 
+    /// First-launch gate: the user-agreement sheet shows until accepted. The flag
+    /// persists in UserDefaults (`@AppStorage`), so it appears once per install.
+    @AppStorage("hasAcceptedUserAgreement") private var hasAcceptedUserAgreement = false
+    @State private var showUserAgreement = false
+
     // The body is split into small, explicitly typed pieces: the full modifier chain used
     // to blow past the compiler's type-check budget ("unable to type-check this expression
     // in reasonable time"). Each concern now lives in its own property / method below.
@@ -179,6 +184,12 @@ struct ContentView: View {
             // Only Duo carries the system toolbar (vertical bar on the outer display).
             // Straight iPhones use the pre-Duo header + CameraControls instead.
             .toolbar { if self.isDuoDevice { self.duoToolbar } }
+            // First-launch user agreement — slides up from the bottom on EVERY
+            // layout path (Duo and straight iPhone); the user must accept it
+            // before the main UI becomes usable. See UserAgreementView.swift.
+            .sheet(isPresented: $showUserAgreement) {
+                UserAgreementView(onAccept: { showUserAgreement = false })
+            }
     }
 
     /// Reads the device hinge at runtime and reports whether this is a Duo. Apple's
@@ -645,6 +656,8 @@ struct ContentView: View {
         Task.detached(priority: .utility) { await PaddleOCR.prewarm() }
         // Kick the camera session once at launch when we open on the camera tab.
         if source == .camera { await cameraController.setup() }
+        // First launch of this install: present the bottom user-agreement sheet.
+        if !hasAcceptedUserAgreement { showUserAgreement = true }
     }
 
     /// Apple's "Extending your app's background execution time": the system suspends
