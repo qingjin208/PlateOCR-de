@@ -10,9 +10,10 @@ import SwiftUI
 /// explicitly Agree. Decline keeps the sheet up and explains why acceptance is
 /// required (no programmatic exit — Apple rejects `exit(0)` calls).
 struct UserAgreementView: View {
-    /// The official privacy-policy document, served from the marketing site.
+    /// The official privacy-policy document, served from the marketing site
+    /// (alpr-sdk.itlogica.net — verified reachable, HTTP 200).
     private static let policyURL = URL(
-        string: "https://itlogica.com/file/pdf/ITL-ALPR-APP-privacy-policy-en.pdf"
+        string: "https://alpr-sdk.itlogica.net/file/pdf/ITL-ALPR-APP-privacy-policy-en.pdf"
     )!
 
     var onAccept: () -> Void
