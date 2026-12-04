@@ -68,7 +68,7 @@ struct UserAgreementView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .interactiveDismissDisabled()
-        .alert("Agreement Required", isPresented: $self.showDeclineAlert) {
+        .alert("Agreement Required", isPresented: $showDeclineAlert) {
             Button("OK", role: .cancel) {}
         } message: {
             Text("You must accept the Terms of Use to use this app. All recognition is processed locally on your device — no data is collected or uploaded.")
