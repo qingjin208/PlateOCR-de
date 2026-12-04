@@ -2,14 +2,27 @@
  License Plate OCR SDK — Demo App
 
  Abstract:
- Redesigned UI (see Mockups/plate-ocr-demo-redesign.html) with three Duo-aware layouts:
-   • folded (compact / outer display): a right-side vertical control rail sits directly
-     below the status bar, holding the Camera / Photos / Video switcher and the three
-     recognition buttons (Start / Pause / End). Preview + results fill the remaining width.
-   • expanded landscape: the title and recognition picture are on the left screen, the
-     result list on the right screen; no full-width top bar.
-   • expanded portrait: unchanged from the previous build — top function bar plus two
-     panes (picture left, results right).
+ Device split at RUNTIME, detected by the public hinge API (iOS 27.1+):
+ `onHingeChange { _, context in ... }` reports `context.hinge != nil` on iPhone Duo
+ (folded, tented or unfolded — any pose) and `nil` on every straight iPhone. That one
+ signal drives two DIFFERENT UI designs; it works on Duo hardware and the Duo Simulator
+ alike, and needs no hard-coded model identifier.
+
+ • iPhone Duo (hinge present) — three layouts:
+     - folded (compact / outer display): a right-side vertical control rail sits directly
+       below the status bar, holding the Camera / Photos / Video switcher and the three
+       recognition buttons (Start / Pause / End). Preview + results fill the remaining width.
+     - expanded landscape: the title and recognition picture are on the left screen, the
+       result list on the right screen; no full-width top bar.
+     - expanded portrait: top function bar plus two panes (picture left, results right).
+   All mode / recognition controls are standard ToolbarItems so the system places them in
+   the vertical bar on the outer display and in the top bar in portrait.
+
+ • Straight iPhone — e.g. iPhone 12 (hinge nil, incl. iOS < 27.1) — the PRE-Duo layout,
+   unchanged by the Duo work: a single scrolling column with a header (region dropdown
+   + full-width source segment), the recognition preview with a CameraControls row below
+   it, then the result cards. No size-class / geometry switch and no Duo toolbar on this path.
+
  Advanced controls (input channel, enhancement, detector thresholds) live in a bottom
  sheet that is no longer exposed by a header button.
 
@@ -144,6 +157,12 @@ struct ContentView: View {
     /// iPad and Split View, unlike a hard-coded device width or interface orientation.
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    /// RUNTIME device identity. Apple's public hinge API (iOS 27.1+) reports a non-nil
+    /// `DeviceHinge` on iPhone Duo in every pose and nil on every straight iPhone.
+    /// Default false = straight iPhone layout; Duo flips it true via `onHingeChange`.
+    /// Unlike `#if targetEnvironment(simulator)` this is correct on Duo HARDWARE too.
+    @State private var isDuoDevice = false
+
     // The body is split into small, explicitly typed pieces: the full modifier chain used
     // to blow past the compiler's type-check budget ("unable to type-check this expression
     // in reasonable time"). Each concern now lives in its own property / method below.
@@ -153,12 +172,31 @@ struct ContentView: View {
     var body: some View {
         sessionReactions
             .task { await initialSetup() }
-            // iPhone Duo (iOS 27.1 SDK): NavigationStack's toolbar is laid out in the
-            // vertical bar beside the status bar on the outer display and in landscape on
-            // the inner display. All mode / recognition controls live here as standard
-            // ToolbarItems so the system places them under the clock / Wi-Fi / camera
-            // column — custom controls are explicitly ignored by this system behaviour.
-            .toolbar { self.duoToolbar }
+            // RUNTIME hinge detection: nil on straight iPhone, non-nil on Duo (any pose).
+            // The modifier is a no-op below iOS 27.1, where no Duo exists, so the flag
+            // stays false and those devices get the pre-Duo layout.
+            .modifier(HingeDetector(isDuo: $isDuoDevice))
+            // Only Duo carries the system toolbar (vertical bar on the outer display).
+            // Straight iPhones use the pre-Duo header + CameraControls instead.
+            .toolbar { if self.isDuoDevice { self.duoToolbar } }
+    }
+
+    /// Reads the device hinge at runtime and reports whether this is a Duo. Apple's
+    /// `onHingeChange` fires immediately with the current context, then on every pose
+    /// change; `context.hinge` is nil on straight iPhones. Guarded with `@available`
+    /// so the app still builds/runs on iOS 18–27.0, which get the pre-Duo layout.
+    private struct HingeDetector: ViewModifier {
+        @Binding var isDuo: Bool
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if #available(iOS 27.1, *) {
+                content.onHingeChange { _, context in
+                    isDuo = (context.hinge != nil)
+                }
+            } else {
+                content
+            }
+        }
     }
 
     /// Standard toolbar content. Every item carries an icon so the system moves it to the
@@ -229,24 +267,59 @@ struct ContentView: View {
     /// signal is the horizontal size class (Apple's iPhone Duo guidance); window
     /// geometry is only a fallback. Explicit `self.` inside the escaping GeometryReader
     /// builder keeps the capture semantics unambiguous under Swift 6 / Xcode 27.
+    @ViewBuilder
     private var decoratedContent: some View {
-        // Read the trait outside the escaping GeometryReader builder so the closure
-        // captures a plain Bool, and keep one explicit opaque-return path (a
-        // multi-statement `some View` body needs an explicit `return`).
-        let wideTraits = horizontalSizeClass == .regular
-        let content = GeometryReader { geo in
-            let layout = Self.resolveLayout(size: geo.size, wide: wideTraits)
-            // No manual status-bar offset: the controls now live in the system toolbar,
-            // which lays itself out OUTSIDE the safe area and automatically avoids the
-            // status bar / camera (Apple: "Respect safe areas", iPhone Duo Tech Talk).
-            // Foreground content stays in the safe area and the system handles the
-            // asymmetric insets on each side.
-            self.rootLayout(layout, size: geo.size)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .overlay { self.settingsOverlay }
-        }
-        return content
+        if isDuoDevice {
+            // Duo (hinge detected at runtime): the three current layouts, driven by
+            // size class / geometry. Read the trait outside the escaping builder so
+            // the closure captures a plain Bool.
+            let wideTraits = horizontalSizeClass == .regular
+            GeometryReader { geo in
+                let layout = Self.resolveLayout(size: geo.size, wide: wideTraits)
+                self.rootLayout(layout, size: geo.size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .overlay { self.settingsOverlay }
+            }
             .animation(.easeInOut(duration: 0.3), value: showSettings)
+        } else {
+            // Straight iPhone: the PRE-Duo single scrolling column — region/source
+            // header, preview with CameraControls below it, then results. Identical
+            // to the build before the Duo work; no size-class switch, no Duo toolbar.
+            scrollContent
+                .overlay { self.settingsOverlay }
+                .animation(.easeInOut(duration: 0.3), value: showSettings)
+        }
+    }
+
+    /// PRE-Duo iPhone layout, restored verbatim for real devices. Kept as a separate
+    /// property so Duo changes in `rootLayout`/`foldedContent` cannot leak into it.
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                self.header
+                self.mediaPreview(cameraHeight: 470)
+                self.resultsSection
+                self.diagnosticsPanel
+                self.errorText
+            }
+            .padding(.vertical)
+        }
+    }
+
+    /// PRE-Duo header: region dropdown + full-width Camera / Photos / Video segment.
+    private var header: some View {
+        VStack(spacing: 10) {
+            HStack {
+                self.regionMenu()
+                Spacer(minLength: 0)
+                // Settings gear intentionally hidden — the sheet stays reachable via
+                // the on-device advanced controls, exactly as before the Duo work.
+            }
+            SourceSegment(selection: $source)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal)
+        .padding(.top, 8)
     }
 
     /// The three Duo-aware layouts. Folded = compact/outer display, ONE column on the
@@ -663,8 +736,11 @@ struct ContentView: View {
                 .allowsHitTesting(source == .camera)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
-            // Recognition controls (Start/Pause/Stop) and the mode switcher are system
-            // ToolbarItems now — never drawn under the preview, so no duplicate controls.
+            // Straight iPhone: PRE-Duo transport row below the preview. On Duo the
+            // controls are system ToolbarItems, so no duplicate row is drawn there.
+            if !isDuoDevice, source == .camera {
+                CameraControls(controller: cameraController)
+            }
             if source == .image { imagePreview }
             if source == .video { videoPreview }
         }
