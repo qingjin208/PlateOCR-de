@@ -188,7 +188,10 @@ struct ContentView: View {
             // layout path (Duo and straight iPhone); the user must accept it
             // before the main UI becomes usable. See UserAgreementView.swift.
             .sheet(isPresented: $showUserAgreement) {
-                UserAgreementView(onAccept: { showUserAgreement = false })
+                UserAgreementView(onAccept: {
+                    self.hasAcceptedUserAgreement = true
+                    self.showUserAgreement = false
+                })
             }
     }
 
